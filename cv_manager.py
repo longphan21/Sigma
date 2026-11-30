@@ -100,6 +100,17 @@ def _format_lot_period(start_d: Any, end_d: Any) -> str:
     return s or e or "-"
 
 
+def _format_analyte_heading(test_code: str, full_name: str) -> str:
+    """Tránh lặp tên dạng Chloride (Chloride (Chloride)) trên tiêu đề Bước 2."""
+    c = str(test_code or "").strip()
+    f = str(full_name or "").strip()
+    if not f or f.lower() == c.lower():
+        return f"**{c}**"
+    if f.lower().startswith(f"{c.lower()} ({c.lower()}"):
+        return f"**{c}**"
+    return f"**{c}** ({f})"
+
+
 def _parse_date_safe(val: Any, fallback: date) -> date:
     """Chuyển chuỗi ngày (DD/MM/YYYY, MM/YYYY, YYYY-MM-DD) sang đối tượng date an toàn cho lịch."""
     if isinstance(val, datetime):
@@ -672,11 +683,12 @@ def render_cv_manager_page():
             """)
 
         # ======================================================================
-        # STEP 2: ADD / UPDATE IQC LOT (HỖ TRỢ TÍNH SD POOLED NHIỀU ĐỢT SET RANGE)
+        # STEP 2: ADD / UPDATE IQC LOT — TÁCH RÕ CỤM THÔNG TIN, CỤM SD & CỤM MEAN
         # ======================================================================
         with st.container(border=True):
+            analyte_heading = _format_analyte_heading(sel_test, full_name_str)
             step2_locked = render_step_lock_header(
-                title_md=f"#### :material/inventory_2: 2. Add / Update IQC Lot — **{sel_test}** ({full_name_str})",
+                title_md=f"#### :material/inventory_2: 2. Add / Update IQC Lot — {analyte_heading}",
                 lock_key="_lock_cv_step2",
                 step_label="Step 2",
                 lock_also_keys=["_lock_cv_step1"],
@@ -790,6 +802,7 @@ def render_cv_manager_page():
                     st.session_state["cv_sd_seg_seed"] = loaded_seg_df.copy()
                     st.session_state["cv_sd_seg_ver"] = int(st.session_state.get("cv_sd_seg_ver", 0)) + 1
 
+            # --- KHỐI A: THÔNG TIN CHUNG CỦA LÔ QC ---
             r1_c1, r1_c2, r1_c3, r1_c4, r1_c5, r1_c6 = st.columns(
                 [1.25, 0.95, 0.85, 0.85, 1.25, 1.25], vertical_alignment="bottom"
             )
@@ -844,9 +857,33 @@ def render_cv_manager_page():
                 disabled=step2_locked,
             )
 
-            current_mode = st.session_state.get("cv_in_calc_mode", "Auto (SD/Mean)")
-            is_auto_mode = (current_mode == "Auto (SD/Mean)")
-            is_null_mode = (current_mode == "CV% Only (Null Mean/SD/n)")
+            render_html('<hr style="border:none; border-top:1px dashed #C8E6C9; margin:10px 0 8px 0;">')
+
+            # --- THANH CHỌN CHẾ ĐỘ NHẬP CV% (CỐ ĐỊNH 1 VỊ TRÍ CHO CẢ 3 CHẾ ĐỘ) ---
+            mode_c1, mode_c2 = st.columns([1.45, 3.55], vertical_alignment="bottom")
+            calc_mode = mode_c1.selectbox(
+                "CV% Input Mode",
+                options=mode_options,
+                key="cv_in_calc_mode",
+                disabled=step2_locked,
+            )
+
+            is_auto_mode = (calc_mode == "Auto (SD/Mean)")
+            is_null_mode = (calc_mode == "CV% Only (Null Mean/SD/n)")
+
+            if is_auto_mode:
+                mode_hint = "💡 <b>Cụm trái:</b> Nhập 1 dòng SD & n (nếu không set range) hoặc thêm nhiều đợt để gộp SD pooled &nbsp;|&nbsp; <b>Cụm phải:</b> Nhập Mean tích lũy để tính CV%."
+            elif is_null_mode:
+                mode_hint = "💡 Chế độ <b>Huyết học / chỉ nhập CV%</b>: Mean, SD và n được lưu dạng <code>Null</code>."
+            else:
+                mode_hint = "💡 Chế độ <b>Manual CV%</b>: Nhập trực tiếp Mean, SD, CV% và tổng số điểm n của lô QC."
+
+            with mode_c2:
+                render_html(f"""
+                <div style="background-color:#F4FAF6; border:1px solid #DCEEE0; border-radius:7px; padding:7px 11px; font-size:0.77rem; color:#334E68; height:36px; display:flex; align-items:center; overflow:hidden; white-space:nowrap; text-overflow:ellipsis;">
+                    <span>{mode_hint}</span>
+                </div>
+                """)
 
             sd_segments_to_save = ""
             save_clicked = False
@@ -885,153 +922,203 @@ def render_cv_manager_page():
                     st.session_state["cv_sd_seg_seed"] = blank_one.copy()
                     st.session_state["cv_sd_seg_ver"] = int(st.session_state.get("cv_sd_seg_ver", 0)) + 1
 
-                a1, a2, a3, a4, a5 = st.columns([1.45, 1.15, 1.05, 0.90, 0.90], vertical_alignment="bottom")
-                calc_mode = a1.selectbox(
-                    "CV% Input Mode",
-                    options=mode_options,
-                    key="cv_in_calc_mode",
-                    disabled=step2_locked,
-                )
-                mean_in = a2.number_input(
-                    f"Mean tích lũy ({unit_str or 'val'})",
-                    min_value=0.0,
-                    max_value=1000000.0,
-                    step=0.1,
-                    format="%.3f",
-                    key="cv_in_mean",
-                    disabled=step2_locked,
-                )
-                a3.button(
-                    ":material/add: Thêm đợt SR",
-                    type="secondary",
-                    use_container_width=True,
-                    disabled=step2_locked,
-                    on_click=_add_sd_segment_cb,
-                    key="cv_btn_add_seg",
-                )
-                cur_seg_len = len(st.session_state["cv_sd_seg_df"]) if isinstance(st.session_state.get("cv_sd_seg_df"), pd.DataFrame) else 1
-                a4.button(
-                    ":material/remove: Bớt đợt",
-                    type="secondary",
-                    use_container_width=True,
-                    disabled=(step2_locked or cur_seg_len <= 1),
-                    on_click=_del_sd_segment_cb,
-                    key="cv_btn_del_seg",
-                )
-                a5.button(
-                    ":material/restart_alt: Reset 1 đợt",
-                    type="secondary",
-                    use_container_width=True,
-                    disabled=step2_locked,
-                    on_click=_reset_sd_segment_cb,
-                    key="cv_btn_rst_seg",
-                )
+                col_sd_cluster, col_mean_cluster = st.columns([2.55, 2.45], gap="medium")
 
-                seg_col_l, seg_col_r = st.columns([2.25, 2.75], gap="medium")
+                # ==============================================================
+                # CỤM 1 (TRÁI): GOM TOÀN BỘ PHẦN SD + NÚT THÊM/BỚT + SD POOLED
+                # ==============================================================
+                with col_sd_cluster:
+                    with st.container(border=True):
+                        render_html("""
+                        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:6px;">
+                            <div style="font-size:0.84rem; font-weight:800; color:#0A2540;">📐 Cụm SD — Các đợt Set Range</div>
+                            <span style="font-size:0.71rem; font-weight:700; color:#2E7D32; background:#E6F4EA; border:1px solid #A5D6A7; border-radius:999px; padding:1px 8px;">CLSI C24-A4</span>
+                        </div>
+                        """)
 
-                with seg_col_l:
-                    seg_editor_key = f"cv_sd_seg_editor_{st.session_state['cv_sd_seg_ver']}_{int(step2_locked)}"
-                    if seg_editor_key not in st.session_state:
-                        st.session_state["cv_sd_seg_seed"] = st.session_state["cv_sd_seg_df"].copy().reset_index(drop=True)
+                        seg_editor_key = f"cv_sd_seg_editor_{st.session_state['cv_sd_seg_ver']}_{int(step2_locked)}"
+                        if seg_editor_key not in st.session_state:
+                            st.session_state["cv_sd_seg_seed"] = st.session_state["cv_sd_seg_df"].copy().reset_index(drop=True)
 
-                    edited_seg_df = st.data_editor(
-                        st.session_state["cv_sd_seg_seed"],
-                        num_rows="fixed",
-                        hide_index=True,
-                        use_container_width=True,
-                        column_config={
-                            SEG_COL_NAME: st.column_config.TextColumn(
-                                "Đợt set range",
-                                width="medium",
-                                disabled=step2_locked,
-                            ),
-                            SEG_COL_SD: st.column_config.NumberColumn(
-                                f"SD ({unit_str or 'val'})",
-                                min_value=0.0,
-                                max_value=100000.0,
-                                step=0.001,
-                                format="%.4f",
-                                width="small",
-                                disabled=step2_locked,
-                            ),
-                            SEG_COL_N: st.column_config.NumberColumn(
-                                "n (số điểm)",
-                                min_value=1,
-                                max_value=10000,
-                                step=1,
-                                format="%d",
-                                width="small",
-                                disabled=step2_locked,
-                            ),
-                        },
-                        key=seg_editor_key,
-                    )
-                    st.session_state["cv_sd_seg_df"] = edited_seg_df.copy()
+                        edited_seg_df = st.data_editor(
+                            st.session_state["cv_sd_seg_seed"],
+                            num_rows="fixed",
+                            hide_index=True,
+                            use_container_width=True,
+                            column_config={
+                                SEG_COL_NAME: st.column_config.TextColumn(
+                                    "Đợt set range",
+                                    width="medium",
+                                    disabled=step2_locked,
+                                ),
+                                SEG_COL_SD: st.column_config.NumberColumn(
+                                    f"SD ({unit_str or 'val'})",
+                                    min_value=0.0,
+                                    max_value=100000.0,
+                                    step=0.001,
+                                    format="%.4f",
+                                    width="small",
+                                    disabled=step2_locked,
+                                ),
+                                SEG_COL_N: st.column_config.NumberColumn(
+                                    "n (điểm)",
+                                    min_value=1,
+                                    max_value=10000,
+                                    step=1,
+                                    format="%d",
+                                    width="small",
+                                    disabled=step2_locked,
+                                ),
+                            },
+                            key=seg_editor_key,
+                        )
+                        st.session_state["cv_sd_seg_df"] = edited_seg_df.copy()
 
-                pooled_res = _calc_sd_pooled_from_segments(edited_seg_df)
-                sd_pooled_raw = pooled_res["sd_pooled_raw"]
-                sd_pooled_4dec = pooled_res["sd_pooled_4dec"]
-                total_n_lot = pooled_res["total_n"]
-                k_segs = pooled_res["k"]
+                        # 3 nút thao tác đặt ngay dưới bảng SD (cùng 1 cụm)
+                        cur_seg_len = len(edited_seg_df)
+                        sb1, sb2, sb3 = st.columns(3)
+                        sb1.button(
+                            ":material/add: Thêm đợt",
+                            type="secondary",
+                            use_container_width=True,
+                            disabled=step2_locked,
+                            on_click=_add_sd_segment_cb,
+                            key="cv_btn_add_seg",
+                        )
+                        sb2.button(
+                            ":material/remove: Bớt đợt",
+                            type="secondary",
+                            use_container_width=True,
+                            disabled=(step2_locked or cur_seg_len <= 1),
+                            on_click=_del_sd_segment_cb,
+                            key="cv_btn_del_seg",
+                        )
+                        sb3.button(
+                            ":material/restart_alt: Reset",
+                            type="secondary",
+                            use_container_width=True,
+                            disabled=step2_locked,
+                            on_click=_reset_sd_segment_cb,
+                            key="cv_btn_rst_seg",
+                        )
 
-                auto_cv = round((sd_pooled_raw / float(mean_in)) * 100.0, 3) if (float(mean_in) > 0 and pooled_res["has_valid"]) else 0.0
-                cv_in = float(auto_cv)
-                mean_to_save: Optional[float] = float(mean_in)
-                sd_to_save: Optional[float] = float(sd_pooled_4dec) if pooled_res["has_valid"] else None
-                n_to_save: Optional[int] = int(total_n_lot) if pooled_res["has_valid"] else None
-                sd_segments_to_save = (
-                    json.dumps(pooled_res["valid_segments"], ensure_ascii=False)
-                    if pooled_res["valid_segments"]
-                    else ""
-                )
+                        pooled_res = _calc_sd_pooled_from_segments(edited_seg_df)
+                        sd_pooled_raw = pooled_res["sd_pooled_raw"]
+                        sd_pooled_4dec = pooled_res["sd_pooled_4dec"]
+                        total_n_lot = pooled_res["total_n"]
+                        k_segs = pooled_res["k"]
 
-                with seg_col_r:
-                    m_sd, m_n, m_cv = st.columns(3)
-                    m_sd.metric("SD tích lũy (Pool)", f"{sd_pooled_4dec:.4f}" if pooled_res["has_valid"] else "-")
-                    m_n.metric("Total N (lot)", f"{total_n_lot} ({k_segs} đợt)" if pooled_res["has_valid"] else "-")
-                    m_cv.metric("CV % (Auto)", f"{cv_in:.3f}%" if cv_in > 0 else "-")
+                        sd_disp_str = f"{sd_pooled_4dec:.4f}" if pooled_res["has_valid"] else "-"
+                        n_disp_str = f"{total_n_lot} ({k_segs} đợt)" if pooled_res["has_valid"] else "-"
+                        unit_badge = f" {unit_str}" if (pooled_res["has_valid"] and unit_str) else ""
 
-                    cv_formula_txt = (
-                        f"({sd_pooled_4dec:.4f} / {float(mean_in):.3f}) × 100 = {cv_in:.3f}%"
-                        if (float(mean_in) > 0 and pooled_res["has_valid"])
-                        else "-"
-                    )
-                    warn_parts = []
-                    if pooled_res["invalid_n_rows"]:
-                        warn_parts.append(f"⚠️ {', '.join(pooled_res['invalid_n_rows'])} cần n > 1")
-                    if pooled_res["has_valid"] and total_n_lot < 20:
-                        warn_parts.append(f"⚠️ Total N = {total_n_lot} < 20")
-                    warn_html = (
-                        f"<span><b style='color:#B45309;'>{' • '.join(warn_parts)}</b></span>"
-                        if warn_parts
-                        else ""
-                    )
+                        warn_msgs = []
+                        if pooled_res["invalid_n_rows"]:
+                            warn_msgs.append(f"⚠️ {', '.join(pooled_res['invalid_n_rows'])} cần n > 1")
+                        if pooled_res["has_valid"] and total_n_lot < 20:
+                            warn_msgs.append(f"⚠️ Total N = {total_n_lot} < 20")
+                        warn_banner = (
+                            f'<div style="margin-top:6px; font-size:0.75rem; font-weight:700; color:#B45309;">{" • ".join(warn_msgs)}</div>'
+                            if warn_msgs
+                            else ""
+                        )
 
-                    render_html(f"""
-                    <div class="history-meta-bar" style="margin-top:6px; margin-bottom:8px;">
-                        <span><b>SD pooled (CLSI C24-A4):</b> <code>{pooled_res['formula_detail']}</code></span>
-                        <span><b>CV tích lũy:</b> <code>{cv_formula_txt}</code></span>
-                        {warn_html}
-                    </div>
-                    """)
+                        render_html(f"""
+                        <div style="background-color:#F4FAF6; border:1px solid #C8E6C9; border-radius:7px; padding:8px 10px; margin-top:8px;">
+                            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                                <div style="font-size:0.79rem; color:#1B4F72;">
+                                    SD tích lũy (Pool): <b style="font-family:'JetBrains Mono',monospace; font-size:0.95rem; color:#0A2540;">{sd_disp_str}{unit_badge}</b>
+                                </div>
+                                <div style="font-size:0.79rem; color:#1B4F72;">
+                                    Tổng điểm N: <b style="font-family:'JetBrains Mono',monospace; font-size:0.90rem; color:#1B5E20;">{n_disp_str}</b>
+                                </div>
+                            </div>
+                            {warn_banner}
+                            <details style="margin-top:6px; border-top:1px dashed #CBE6D0; padding-top:5px;">
+                                <summary style="cursor:pointer; font-size:0.74rem; font-weight:600; color:#2E7D32; list-style:none;">▸ Xem chi tiết công thức SD pooled</summary>
+                                <div style="margin-top:4px; font-family:'JetBrains Mono',monospace; font-size:0.73rem; color:#334E68; word-break:break-word; line-height:1.45;">
+                                    {pooled_res['formula_detail']}
+                                </div>
+                            </details>
+                        </div>
+                        """)
 
-                    save_clicked = st.button(
-                        ":material/save: Save Lot Data",
-                        type="primary",
-                        use_container_width=True,
-                        disabled=step2_locked,
-                        key="cv_btn_save_lot_auto",
-                    )
+                # ==============================================================
+                # CỤM 2 (PHẢI): GOM MEAN TÍCH LŨY + KẾT QUẢ CV% + LƯU LÔ
+                # ==============================================================
+                with col_mean_cluster:
+                    with st.container(border=True):
+                        render_html("""
+                        <div style="display:flex; align-items:center; justify-content:space-between; margin-bottom:6px;">
+                            <div style="font-size:0.84rem; font-weight:800; color:#0A2540;">🎯 Cụm Mean & Kết quả CV% tích lũy</div>
+                            <span style="font-size:0.71rem; font-weight:700; color:#1B4F72; background:#E3F2FD; border:1px solid #90CAF9; border-radius:999px; padding:1px 8px;">Auto CV%</span>
+                        </div>
+                        """)
+
+                        mean_in = st.number_input(
+                            f"Mean tích lũy toàn lot ({unit_str or 'val'})",
+                            min_value=0.0,
+                            max_value=1000000.0,
+                            step=0.1,
+                            format="%.3f",
+                            key="cv_in_mean",
+                            disabled=step2_locked,
+                        )
+
+                        auto_cv = round((sd_pooled_raw / float(mean_in)) * 100.0, 3) if (float(mean_in) > 0 and pooled_res["has_valid"]) else 0.0
+                        cv_in = float(auto_cv)
+                        mean_to_save: Optional[float] = float(mean_in)
+                        sd_to_save: Optional[float] = float(sd_pooled_4dec) if pooled_res["has_valid"] else None
+                        n_to_save: Optional[int] = int(total_n_lot) if pooled_res["has_valid"] else None
+                        sd_segments_to_save = (
+                            json.dumps(pooled_res["valid_segments"], ensure_ascii=False)
+                            if pooled_res["valid_segments"]
+                            else ""
+                        )
+
+                        if cv_in > 0:
+                            cv_formula_line = f"SD pool ({sd_pooled_4dec:.4f}) ÷ Mean ({float(mean_in):.3f}) × 100"
+                            if total_n_lot >= 20:
+                                badge_cv = format_status_badge_html("PASS")
+                            else:
+                                badge_cv = format_status_badge_html(f"WARN (N={total_n_lot}<20)")
+                            cv_box_bg = "#EEF8F0"
+                            cv_box_border = "#81C784"
+                            cv_val_color = "#1B5E20"
+                            cv_main_txt = f"{cv_in:.3f}%"
+                        else:
+                            cv_formula_line = "Nhập Mean > 0 và ít nhất 1 đợt SD hợp lệ (n > 1)"
+                            badge_cv = format_status_badge_html("CHƯA ĐỦ DỮ LIỆU")
+                            cv_box_bg = "#FAFDFB"
+                            cv_box_border = "#C8E6C9"
+                            cv_val_color = "#64748B"
+                            cv_main_txt = "—"
+
+                        render_html(f"""
+                        <div style="background-color:{cv_box_bg}; border:1.5px solid {cv_box_border}; border-left:5px solid #2E7D32; border-radius:9px; padding:12px 14px; margin:10px 0 12px 0;">
+                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                                <span style="font-size:0.77rem; font-weight:700; color:#1B4F72; text-transform:uppercase; letter-spacing:0.03em;">CV% tích lũy của Lot</span>
+                                {badge_cv}
+                            </div>
+                            <div style="font-family:'JetBrains Mono',monospace; font-size:1.65rem; font-weight:800; color:{cv_val_color}; line-height:1.2; margin:2px 0 6px 0;">
+                                {cv_main_txt}
+                            </div>
+                            <div style="font-family:'JetBrains Mono',monospace; font-size:0.75rem; color:#334E68; padding-top:6px; border-top:1px dashed #B9E2C2;">
+                                {cv_formula_line}
+                            </div>
+                        </div>
+                        """)
+
+                        save_clicked = st.button(
+                            ":material/save: Save Lot Data",
+                            type="primary",
+                            use_container_width=True,
+                            disabled=step2_locked,
+                            key="cv_btn_save_lot_auto",
+                        )
             else:
-                r2_c1, r2_c2, r2_c3, r2_c4, r2_c5, r2_c6 = st.columns(
-                    [1.25, 0.95, 0.95, 0.95, 1.2, 1.2], vertical_alignment="bottom"
-                )
-
-                calc_mode = r2_c1.selectbox(
-                    "CV% Input Mode",
-                    options=mode_options,
-                    key="cv_in_calc_mode",
-                    disabled=step2_locked,
+                r2_c2, r2_c3, r2_c4, r2_c5, r2_c6 = st.columns(
+                    [1.0, 1.0, 1.0, 1.1, 1.25], vertical_alignment="bottom"
                 )
 
                 if is_null_mode:
