@@ -1,4 +1,6 @@
 import io
+import json
+import math
 import re
 from datetime import datetime, date
 from typing import List, Dict, Any, Tuple, Optional
@@ -42,6 +44,10 @@ HEMATOLOGY_NULL_DEFAULT_TESTS = {
 
 MIN_PICK_DATE = date(2020, 1, 1)
 MAX_PICK_DATE = date(2035, 12, 31)
+
+SEG_COL_NAME = "Đợt set range"
+SEG_COL_SD = "SD"
+SEG_COL_N = "n"
 
 
 def _sanitize_filename_part(text: str) -> str:
@@ -129,6 +135,133 @@ def _is_valid_pos_num(val: Any) -> bool:
         return False
 
 
+# ==============================================================================
+# HÀM HỖ TRỢ TÍNH SD POOLED CHO 1 LOT QC (NHIỀU ĐỢT SET RANGE — CLSI C24-A4)
+# ==============================================================================
+def _make_segments_df(rows: List[Dict[str, Any]]) -> pd.DataFrame:
+    if not rows:
+        rows = [{SEG_COL_NAME: "Đợt 1", SEG_COL_SD: 2.0, SEG_COL_N: 20.0}]
+    df = pd.DataFrame({
+        SEG_COL_NAME: pd.Series([str(r.get(SEG_COL_NAME, f"Đợt {i + 1}")) for i, r in enumerate(rows)], dtype="object"),
+        SEG_COL_SD: pd.Series([r.get(SEG_COL_SD, float("nan")) for r in rows], dtype="float64"),
+        SEG_COL_N: pd.Series([r.get(SEG_COL_N, float("nan")) for r in rows], dtype="float64"),
+    })
+    return df
+
+
+def _parse_sd_segments_to_df(
+    raw_segments: Any,
+    fallback_sd: Any = None,
+    fallback_n: Any = None,
+) -> pd.DataFrame:
+    """Đọc danh sách đợt set range từ JSON (tương thích ngược với các lô cũ chỉ có 1 cặp SD, n)."""
+    parsed_rows: List[Dict[str, Any]] = []
+    raw_str = str(raw_segments or "").strip()
+    if raw_str:
+        try:
+            loaded = json.loads(raw_str)
+            if isinstance(loaded, list):
+                for idx, item in enumerate(loaded):
+                    if isinstance(item, dict):
+                        lbl = str(item.get("range", "") or "").strip() or f"Đợt {idx + 1}"
+                        sd_v = float(item["sd"]) if _is_valid_pos_num(item.get("sd")) else float("nan")
+                        n_v = float(int(round(float(item["n"])))) if _is_valid_pos_num(item.get("n")) else float("nan")
+                        parsed_rows.append({SEG_COL_NAME: lbl, SEG_COL_SD: sd_v, SEG_COL_N: n_v})
+        except (ValueError, TypeError, json.JSONDecodeError):
+            parsed_rows = []
+
+    if not parsed_rows and _is_valid_pos_num(fallback_sd) and _is_valid_pos_num(fallback_n):
+        parsed_rows = [{
+            SEG_COL_NAME: "Đợt 1",
+            SEG_COL_SD: float(fallback_sd),
+            SEG_COL_N: float(int(round(float(fallback_n)))),
+        }]
+
+    return _make_segments_df(parsed_rows)
+
+
+def _count_lot_segments(raw_segments: Any) -> int:
+    raw_str = str(raw_segments or "").strip()
+    if not raw_str:
+        return 1
+    try:
+        loaded = json.loads(raw_str)
+        if isinstance(loaded, list) and len(loaded) > 0:
+            return len(loaded)
+    except Exception:
+        pass
+    return 1
+
+
+def _calc_sd_pooled_from_segments(df_seg: pd.DataFrame) -> Dict[str, Any]:
+    """
+    Tính SD pooled trong 1 lô QC qua k đợt set range (CLSI C24-A4 trang 29):
+        SD_pooled = sqrt( sum((n_i - 1) * SD_i^2) / (sum(n_i) - k) )
+    - Nếu lô không set range (k = 1): tự rút gọn về SD_pooled = SD_1 và Total N = n_1.
+    - Bỏ qua các dòng trống; cảnh báo nếu có dòng SD > 0 nhưng n <= 1.
+    """
+    valid_segments: List[Dict[str, Any]] = []
+    invalid_n_rows: List[str] = []
+
+    if isinstance(df_seg, pd.DataFrame) and not df_seg.empty:
+        for idx, row in df_seg.iterrows():
+            label = str(row.get(SEG_COL_NAME, "") or "").strip() or f"Đợt {idx + 1}"
+            sd_raw = row.get(SEG_COL_SD)
+            n_raw = row.get(SEG_COL_N)
+
+            if pd.isna(sd_raw) and pd.isna(n_raw):
+                continue
+
+            try:
+                sd_f = float(sd_raw) if pd.notna(sd_raw) else 0.0
+                n_i = int(round(float(n_raw))) if pd.notna(n_raw) else 0
+            except (ValueError, TypeError):
+                continue
+
+            if sd_f > 0 and n_i > 1:
+                valid_segments.append({"range": label, "sd": sd_f, "n": n_i})
+            elif sd_f > 0 and n_i <= 1:
+                invalid_n_rows.append(label)
+
+    k = len(valid_segments)
+    if k == 0:
+        return {
+            "has_valid": False,
+            "k": 0,
+            "total_n": 0,
+            "df_total": 0,
+            "sd_pooled_raw": 0.0,
+            "sd_pooled_4dec": 0.0,
+            "valid_segments": [],
+            "invalid_n_rows": invalid_n_rows,
+            "formula_detail": "-",
+        }
+
+    total_n = sum(s["n"] for s in valid_segments)
+    df_total = total_n - k
+    num_sum = sum((s["n"] - 1) * (s["sd"] ** 2) for s in valid_segments)
+    sd_raw_val = math.sqrt(num_sum / df_total) if df_total > 0 else 0.0
+    sd_4dec = round(sd_raw_val, 4)
+
+    if k == 1:
+        formula_str = f"SD tích lũy = {sd_4dec:.4f} (1 đợt, n = {total_n})"
+    else:
+        terms = " + ".join([f"({s['n']}-1)×{s['sd']:.4f}²" for s in valid_segments])
+        formula_str = f"√[({terms}) / ({total_n} - {k})] = {sd_4dec:.4f}"
+
+    return {
+        "has_valid": True,
+        "k": k,
+        "total_n": total_n,
+        "df_total": df_total,
+        "sd_pooled_raw": sd_raw_val,
+        "sd_pooled_4dec": sd_4dec,
+        "valid_segments": valid_segments,
+        "invalid_n_rows": invalid_n_rows,
+        "formula_detail": formula_str,
+    }
+
+
 def _style_cv_worksheet(ws, df_sheet: pd.DataFrame):
     """Định dạng bảng Excel cho báo cáo CV% tích lũy."""
     header_fill = PatternFill(start_color="1B5E20", end_color="1B5E20", fill_type="solid")
@@ -189,7 +322,7 @@ def _style_cv_worksheet(ws, df_sheet: pd.DataFrame):
 
 def _calc_pooled_cv(df_sub: pd.DataFrame) -> Dict[str, Any]:
     """
-    Tính CV cộng dồn:
+    Tính CV cộng dồn giữa các lô QC đã chọn:
     - Nếu các Lot đều có số điểm n > 0: CV_cộng_dồn = Σ(CV_i * n_i) / Σ(n_i)
     - Nếu Lot thuộc nhóm Huyết học (Mean, SD, n = Null): lấy trực tiếp CV% (1 lot) hoặc trung bình cộng CV% (nhiều lot).
     """
@@ -390,9 +523,16 @@ def render_cv_manager_page():
 
             c_q, c_yr, c_inst, c_test, c_lv = st.columns([0.85, 0.65, 1.70, 1.80, 0.80], vertical_alignment="bottom")
 
+            def _reset_segments_default():
+                default_df = _make_segments_df([])
+                st.session_state["cv_sd_seg_df"] = default_df
+                st.session_state["cv_sd_seg_seed"] = default_df.copy()
+                st.session_state["cv_sd_seg_ver"] = int(st.session_state.get("cv_sd_seg_ver", 0)) + 1
+
             def _on_cv_context_change(_val=None):
                 st.session_state["cv_lot_edit_mode"] = "+ New Lot"
                 st.session_state["_lock_cv_step2"] = False
+                _reset_segments_default()
 
             q_idx_map = {q_no: label for q_no, label, _ in QUARTER_OPTIONS}
             sel_q_no = persistent_selectbox(
@@ -532,7 +672,7 @@ def render_cv_manager_page():
             """)
 
         # ======================================================================
-        # STEP 2: ADD / UPDATE IQC LOT (GIỮ NGUYÊN HIỆN TRẠNG KHI ĐỔI LEVEL/TEST/SAVE)
+        # STEP 2: ADD / UPDATE IQC LOT (HỖ TRỢ TÍNH SD POOLED NHIỀU ĐỢT SET RANGE)
         # ======================================================================
         with st.container(border=True):
             step2_locked = render_step_lock_header(
@@ -548,7 +688,9 @@ def render_cv_manager_page():
                 for _, r in df_test_lots.iterrows():
                     p_txt = _format_lot_period(r.get("start_date", ""), r.get("cutoff_date", ""))
                     n_txt = f"n={int(r['n_points'])}" if _is_valid_pos_num(r.get("n_points")) else "n=Null"
-                    lbl = f"[L{int(r['level_no'])}] Lot {r['lot_no']} ({p_txt} | {r['lot_status']} | {n_txt})"
+                    seg_cnt = _count_lot_segments(r.get("sd_segments", ""))
+                    seg_txt = f" • {seg_cnt} đợt SR" if seg_cnt > 1 else ""
+                    lbl = f"[L{int(r['level_no'])}] Lot {r['lot_no']} ({p_txt} | {r['lot_status']} | {n_txt}{seg_txt})"
                     existing_lot_opts.append(lbl)
                     lot_lookup[lbl] = r.to_dict()
 
@@ -558,7 +700,6 @@ def render_cv_manager_page():
                 "CV% Only (Null Mean/SD/n)",
             ]
 
-            # Tự động bật chế độ Null khi chuyển qua lại giữa nhóm Huyết học và Sinh hóa, không reset nếu cùng nhóm
             cur_is_heme = sel_test.strip().upper() in HEMATOLOGY_NULL_DEFAULT_TESTS
             if (
                 "cv_in_calc_mode" not in st.session_state
@@ -569,7 +710,6 @@ def render_cv_manager_page():
                     "CV% Only (Null Mean/SD/n)" if cur_is_heme else "Auto (SD/Mean)"
                 )
 
-            # Khởi tạo 1 lần duy nhất các trường nhập liệu Bước 2 để không bị mất khi đổi Level/Analyte hoặc bấm Save
             if "cv_lot_edit_mode" not in st.session_state or st.session_state["cv_lot_edit_mode"] not in existing_lot_opts:
                 st.session_state["cv_lot_edit_mode"] = "+ New Lot"
             if "cv_in_lv" not in st.session_state:
@@ -592,11 +732,18 @@ def render_cv_manager_page():
                 st.session_state["cv_in_cv_man"] = 2.0
             if "cv_in_n" not in st.session_state:
                 st.session_state["cv_in_n"] = 20
+            if "cv_sd_seg_df" not in st.session_state:
+                st.session_state["cv_sd_seg_df"] = _make_segments_df([])
+            if "cv_sd_seg_seed" not in st.session_state:
+                st.session_state["cv_sd_seg_seed"] = st.session_state["cv_sd_seg_df"].copy()
+            if "cv_sd_seg_ver" not in st.session_state:
+                st.session_state["cv_sd_seg_ver"] = 0
 
             def _on_edit_lot_change(lot_map: Dict[str, Dict[str, Any]], max_lv: int):
                 chosen = st.session_state.get("cv_lot_edit_mode", "+ New Lot")
                 pre = lot_map.get(chosen)
                 if not pre:
+                    _reset_segments_default()
                     return
 
                 lv_val = int(pre.get("level_no", 1) or 1)
@@ -633,6 +780,15 @@ def render_cv_manager_page():
                         else 2.0
                     )
                     st.session_state["cv_in_n"] = max(1, int(float(pre.get("n_points"))))
+
+                    loaded_seg_df = _parse_sd_segments_to_df(
+                        raw_segments=pre.get("sd_segments", ""),
+                        fallback_sd=pre.get("sd_val"),
+                        fallback_n=pre.get("n_points"),
+                    )
+                    st.session_state["cv_sd_seg_df"] = loaded_seg_df.copy()
+                    st.session_state["cv_sd_seg_seed"] = loaded_seg_df.copy()
+                    st.session_state["cv_sd_seg_ver"] = int(st.session_state.get("cv_sd_seg_ver", 0)) + 1
 
             r1_c1, r1_c2, r1_c3, r1_c4, r1_c5, r1_c6 = st.columns(
                 [1.25, 0.95, 0.85, 0.85, 1.25, 1.25], vertical_alignment="bottom"
@@ -688,53 +844,56 @@ def render_cv_manager_page():
                 disabled=step2_locked,
             )
 
-            r2_c1, r2_c2, r2_c3, r2_c4, r2_c5, r2_c6 = st.columns(
-                [1.25, 0.95, 0.95, 0.95, 1.2, 1.2], vertical_alignment="bottom"
-            )
+            current_mode = st.session_state.get("cv_in_calc_mode", "Auto (SD/Mean)")
+            is_auto_mode = (current_mode == "Auto (SD/Mean)")
+            is_null_mode = (current_mode == "CV% Only (Null Mean/SD/n)")
 
-            calc_mode = r2_c1.selectbox(
-                "CV% Input Mode",
-                options=mode_options,
-                key="cv_in_calc_mode",
-                disabled=step2_locked,
-            )
+            sd_segments_to_save = ""
+            save_clicked = False
 
-            is_null_mode = (calc_mode == "CV% Only (Null Mean/SD/n)")
+            if is_auto_mode:
+                def _add_sd_segment_cb():
+                    cur_df = st.session_state.get("cv_sd_seg_df")
+                    if not isinstance(cur_df, pd.DataFrame) or cur_df.empty:
+                        cur_df = _make_segments_df([])
+                    next_idx = len(cur_df) + 1
+                    new_row = _make_segments_df([{
+                        SEG_COL_NAME: f"Đợt {next_idx}",
+                        SEG_COL_SD: float("nan"),
+                        SEG_COL_N: float("nan"),
+                    }])
+                    merged = pd.concat([cur_df.reset_index(drop=True), new_row], ignore_index=True)
+                    st.session_state["cv_sd_seg_df"] = merged
+                    st.session_state["cv_sd_seg_seed"] = merged.copy()
+                    st.session_state["cv_sd_seg_ver"] = int(st.session_state.get("cv_sd_seg_ver", 0)) + 1
 
-            if is_null_mode:
-                r2_c2.text_input(
-                    f"Mean ({unit_str or 'val'})",
-                    value="Null",
-                    disabled=True,
-                    key="cv_null_mean_disp",
-                )
-                r2_c3.text_input(
-                    f"SD ({unit_str or 'val'})",
-                    value="Null",
-                    disabled=True,
-                    key="cv_null_sd_disp",
-                )
-                cv_in = r2_c4.number_input(
-                    "CV % (Manual)",
-                    min_value=0.001,
-                    max_value=200.0,
-                    step=0.05,
-                    format="%.3f",
-                    key="cv_in_cv_man",
+                def _del_sd_segment_cb():
+                    cur_df = st.session_state.get("cv_sd_seg_df")
+                    if isinstance(cur_df, pd.DataFrame) and len(cur_df) > 1:
+                        trimmed = cur_df.iloc[:-1].copy().reset_index(drop=True)
+                        st.session_state["cv_sd_seg_df"] = trimmed
+                        st.session_state["cv_sd_seg_seed"] = trimmed.copy()
+                        st.session_state["cv_sd_seg_ver"] = int(st.session_state.get("cv_sd_seg_ver", 0)) + 1
+
+                def _reset_sd_segment_cb():
+                    blank_one = _make_segments_df([{
+                        SEG_COL_NAME: "Đợt 1",
+                        SEG_COL_SD: float("nan"),
+                        SEG_COL_N: float("nan"),
+                    }])
+                    st.session_state["cv_sd_seg_df"] = blank_one
+                    st.session_state["cv_sd_seg_seed"] = blank_one.copy()
+                    st.session_state["cv_sd_seg_ver"] = int(st.session_state.get("cv_sd_seg_ver", 0)) + 1
+
+                a1, a2, a3, a4, a5 = st.columns([1.45, 1.15, 1.05, 0.90, 0.90], vertical_alignment="bottom")
+                calc_mode = a1.selectbox(
+                    "CV% Input Mode",
+                    options=mode_options,
+                    key="cv_in_calc_mode",
                     disabled=step2_locked,
                 )
-                r2_c5.text_input(
-                    "Total QC Points (n)",
-                    value="Null",
-                    disabled=True,
-                    key="cv_null_n_disp",
-                )
-                mean_to_save: Optional[float] = None
-                sd_to_save: Optional[float] = None
-                n_to_save: Optional[int] = None
-            else:
-                mean_in = r2_c2.number_input(
-                    f"Mean ({unit_str or 'val'})",
+                mean_in = a2.number_input(
+                    f"Mean tích lũy ({unit_str or 'val'})",
                     min_value=0.0,
                     max_value=1000000.0,
                     step=0.1,
@@ -742,28 +901,152 @@ def render_cv_manager_page():
                     key="cv_in_mean",
                     disabled=step2_locked,
                 )
+                a3.button(
+                    ":material/add: Thêm đợt SR",
+                    type="secondary",
+                    use_container_width=True,
+                    disabled=step2_locked,
+                    on_click=_add_sd_segment_cb,
+                    key="cv_btn_add_seg",
+                )
+                cur_seg_len = len(st.session_state["cv_sd_seg_df"]) if isinstance(st.session_state.get("cv_sd_seg_df"), pd.DataFrame) else 1
+                a4.button(
+                    ":material/remove: Bớt đợt",
+                    type="secondary",
+                    use_container_width=True,
+                    disabled=(step2_locked or cur_seg_len <= 1),
+                    on_click=_del_sd_segment_cb,
+                    key="cv_btn_del_seg",
+                )
+                a5.button(
+                    ":material/restart_alt: Reset 1 đợt",
+                    type="secondary",
+                    use_container_width=True,
+                    disabled=step2_locked,
+                    on_click=_reset_sd_segment_cb,
+                    key="cv_btn_rst_seg",
+                )
 
-                sd_in = r2_c3.number_input(
-                    f"SD ({unit_str or 'val'})",
-                    min_value=0.0,
-                    max_value=100000.0,
-                    step=0.01,
-                    format="%.4f",
-                    key="cv_in_sd",
+                seg_col_l, seg_col_r = st.columns([2.25, 2.75], gap="medium")
+
+                with seg_col_l:
+                    seg_editor_key = f"cv_sd_seg_editor_{st.session_state['cv_sd_seg_ver']}_{int(step2_locked)}"
+                    if seg_editor_key not in st.session_state:
+                        st.session_state["cv_sd_seg_seed"] = st.session_state["cv_sd_seg_df"].copy().reset_index(drop=True)
+
+                    edited_seg_df = st.data_editor(
+                        st.session_state["cv_sd_seg_seed"],
+                        num_rows="fixed",
+                        hide_index=True,
+                        use_container_width=True,
+                        column_config={
+                            SEG_COL_NAME: st.column_config.TextColumn(
+                                "Đợt set range",
+                                width="medium",
+                                disabled=step2_locked,
+                            ),
+                            SEG_COL_SD: st.column_config.NumberColumn(
+                                f"SD ({unit_str or 'val'})",
+                                min_value=0.0,
+                                max_value=100000.0,
+                                step=0.001,
+                                format="%.4f",
+                                width="small",
+                                disabled=step2_locked,
+                            ),
+                            SEG_COL_N: st.column_config.NumberColumn(
+                                "n (số điểm)",
+                                min_value=1,
+                                max_value=10000,
+                                step=1,
+                                format="%d",
+                                width="small",
+                                disabled=step2_locked,
+                            ),
+                        },
+                        key=seg_editor_key,
+                    )
+                    st.session_state["cv_sd_seg_df"] = edited_seg_df.copy()
+
+                pooled_res = _calc_sd_pooled_from_segments(edited_seg_df)
+                sd_pooled_raw = pooled_res["sd_pooled_raw"]
+                sd_pooled_4dec = pooled_res["sd_pooled_4dec"]
+                total_n_lot = pooled_res["total_n"]
+                k_segs = pooled_res["k"]
+
+                auto_cv = round((sd_pooled_raw / float(mean_in)) * 100.0, 3) if (float(mean_in) > 0 and pooled_res["has_valid"]) else 0.0
+                cv_in = float(auto_cv)
+                mean_to_save: Optional[float] = float(mean_in)
+                sd_to_save: Optional[float] = float(sd_pooled_4dec) if pooled_res["has_valid"] else None
+                n_to_save: Optional[int] = int(total_n_lot) if pooled_res["has_valid"] else None
+                sd_segments_to_save = (
+                    json.dumps(pooled_res["valid_segments"], ensure_ascii=False)
+                    if pooled_res["valid_segments"]
+                    else ""
+                )
+
+                with seg_col_r:
+                    m_sd, m_n, m_cv = st.columns(3)
+                    m_sd.metric("SD tích lũy (Pool)", f"{sd_pooled_4dec:.4f}" if pooled_res["has_valid"] else "-")
+                    m_n.metric("Total N (lot)", f"{total_n_lot} ({k_segs} đợt)" if pooled_res["has_valid"] else "-")
+                    m_cv.metric("CV % (Auto)", f"{cv_in:.3f}%" if cv_in > 0 else "-")
+
+                    cv_formula_txt = (
+                        f"({sd_pooled_4dec:.4f} / {float(mean_in):.3f}) × 100 = {cv_in:.3f}%"
+                        if (float(mean_in) > 0 and pooled_res["has_valid"])
+                        else "-"
+                    )
+                    warn_parts = []
+                    if pooled_res["invalid_n_rows"]:
+                        warn_parts.append(f"⚠️ {', '.join(pooled_res['invalid_n_rows'])} cần n > 1")
+                    if pooled_res["has_valid"] and total_n_lot < 20:
+                        warn_parts.append(f"⚠️ Total N = {total_n_lot} < 20")
+                    warn_html = (
+                        f"<span><b style='color:#B45309;'>{' • '.join(warn_parts)}</b></span>"
+                        if warn_parts
+                        else ""
+                    )
+
+                    render_html(f"""
+                    <div class="history-meta-bar" style="margin-top:6px; margin-bottom:8px;">
+                        <span><b>SD pooled (CLSI C24-A4):</b> <code>{pooled_res['formula_detail']}</code></span>
+                        <span><b>CV tích lũy:</b> <code>{cv_formula_txt}</code></span>
+                        {warn_html}
+                    </div>
+                    """)
+
+                    save_clicked = st.button(
+                        ":material/save: Save Lot Data",
+                        type="primary",
+                        use_container_width=True,
+                        disabled=step2_locked,
+                        key="cv_btn_save_lot_auto",
+                    )
+            else:
+                r2_c1, r2_c2, r2_c3, r2_c4, r2_c5, r2_c6 = st.columns(
+                    [1.25, 0.95, 0.95, 0.95, 1.2, 1.2], vertical_alignment="bottom"
+                )
+
+                calc_mode = r2_c1.selectbox(
+                    "CV% Input Mode",
+                    options=mode_options,
+                    key="cv_in_calc_mode",
                     disabled=step2_locked,
                 )
 
-                auto_cv = round((sd_in / mean_in) * 100.0, 3) if mean_in > 0 else 0.0
-
-                if calc_mode == "Auto (SD/Mean)":
-                    cv_in = r2_c4.number_input(
-                        "CV % (Auto)",
-                        value=float(auto_cv),
-                        format="%.3f",
+                if is_null_mode:
+                    r2_c2.text_input(
+                        f"Mean ({unit_str or 'val'})",
+                        value="Null",
                         disabled=True,
-                        key=f"cv_in_cv_auto_{auto_cv}",
+                        key="cv_null_mean_disp",
                     )
-                else:
+                    r2_c3.text_input(
+                        f"SD ({unit_str or 'val'})",
+                        value="Null",
+                        disabled=True,
+                        key="cv_null_sd_disp",
+                    )
                     cv_in = r2_c4.number_input(
                         "CV % (Manual)",
                         min_value=0.001,
@@ -773,22 +1056,73 @@ def render_cv_manager_page():
                         key="cv_in_cv_man",
                         disabled=step2_locked,
                     )
+                    r2_c5.text_input(
+                        "Total QC Points (n)",
+                        value="Null",
+                        disabled=True,
+                        key="cv_null_n_disp",
+                    )
+                    mean_to_save = None
+                    sd_to_save = None
+                    n_to_save = None
+                else:
+                    mean_in = r2_c2.number_input(
+                        f"Mean ({unit_str or 'val'})",
+                        min_value=0.0,
+                        max_value=1000000.0,
+                        step=0.1,
+                        format="%.3f",
+                        key="cv_in_mean",
+                        disabled=step2_locked,
+                    )
+                    sd_in = r2_c3.number_input(
+                        f"SD ({unit_str or 'val'})",
+                        min_value=0.0,
+                        max_value=100000.0,
+                        step=0.01,
+                        format="%.4f",
+                        key="cv_in_sd",
+                        disabled=step2_locked,
+                    )
+                    cv_in = r2_c4.number_input(
+                        "CV % (Manual)",
+                        min_value=0.001,
+                        max_value=200.0,
+                        step=0.05,
+                        format="%.3f",
+                        key="cv_in_cv_man",
+                        disabled=step2_locked,
+                    )
+                    n_points_in = r2_c5.number_input(
+                        "Total QC Points (n)",
+                        min_value=1,
+                        max_value=10000,
+                        step=1,
+                        key="cv_in_n",
+                        disabled=step2_locked,
+                    )
+                    mean_to_save = float(mean_in)
+                    sd_to_save = float(sd_in)
+                    n_to_save = int(n_points_in)
 
-                n_points_in = r2_c5.number_input(
-                    "Total QC Points (n)",
-                    min_value=1,
-                    max_value=10000,
-                    step=1,
-                    key="cv_in_n",
+                save_clicked = r2_c6.button(
+                    ":material/save: Save Lot Data",
+                    type="primary",
+                    use_container_width=True,
                     disabled=step2_locked,
+                    key="cv_btn_save_lot_other",
                 )
-                mean_to_save = float(mean_in)
-                sd_to_save = float(sd_in)
-                n_to_save = int(n_points_in)
 
-            if r2_c6.button(":material/save: Save Lot Data", type="primary", use_container_width=True, disabled=step2_locked):
+            if save_clicked:
                 if not str(lot_no_in).strip():
                     queue_popup("Missing Lot No", "Please enter a Lot Number before saving.", "warning")
+                    st.rerun()
+                elif is_auto_mode and (mean_to_save is None or mean_to_save <= 0 or sd_to_save is None or sd_to_save <= 0):
+                    queue_popup(
+                        "Thiếu thông số tính SD pooled / CV%",
+                        "Vui lòng nhập Mean tích lũy > 0 và ít nhất 1 đợt set range hợp lệ (SD > 0, n > 1).",
+                        "warning",
+                    )
                     st.rerun()
                 elif float(cv_in) <= 0:
                     queue_popup("Invalid CV%", "CV% must be greater than 0.", "warning")
@@ -796,6 +1130,14 @@ def render_cv_manager_page():
                 else:
                     from_date_str = from_date_in.strftime("%d/%m/%Y") if isinstance(from_date_in, date) else ""
                     to_date_str = to_date_in.strftime("%d/%m/%Y") if isinstance(to_date_in, date) else ""
+
+                    seg_note = ""
+                    if is_null_mode:
+                        seg_note = "Null Mean/SD/n"
+                    elif is_auto_mode and sd_segments_to_save:
+                        seg_n_cnt = _count_lot_segments(sd_segments_to_save)
+                        if seg_n_cnt > 1:
+                            seg_note = f"SD pooled ({seg_n_cnt} đợt set range)"
 
                     save_iqc_lot(
                         instrument_name=sel_inst,
@@ -812,13 +1154,15 @@ def render_cv_manager_page():
                         sd_val=sd_to_save,
                         cv_pct=float(cv_in),
                         n_points=n_to_save,
-                        notes="Null Mean/SD/n" if is_null_mode else "",
+                        notes=seg_note,
+                        sd_segments=sd_segments_to_save,
                     )
                     period_saved = _format_lot_period(from_date_str, to_date_str)
                     n_msg = "n=Null" if n_to_save is None else f"n={n_to_save}"
+                    sd_msg = f"SD pool = {sd_to_save:.4f}, " if (is_auto_mode and sd_to_save is not None) else ""
                     queue_popup(
                         "Saved Lot Successfully",
-                        f"Saved Lot {lot_no_in} ({period_saved} | {level_names[int(sel_lv_no) - 1]}: CV = {float(cv_in):.3f}%, {n_msg}).",
+                        f"Saved Lot {lot_no_in} ({period_saved} | {level_names[int(sel_lv_no) - 1]}: {sd_msg}CV = {float(cv_in):.3f}%, {n_msg}).",
                         "success",
                     )
                     st.rerun()
@@ -899,7 +1243,7 @@ def render_cv_manager_page():
                                     "usage_period": st.column_config.TextColumn("Period (From – To)", width="medium", disabled=True),
                                     "lot_status": st.column_config.TextColumn("Status", width="small", disabled=True),
                                     "mean_val": st.column_config.NumberColumn("Mean", format="%.2f", width="small", disabled=True),
-                                    "sd_val": st.column_config.NumberColumn("SD", format="%.3f", width="small", disabled=True),
+                                    "sd_val": st.column_config.NumberColumn("SD (Pool)", format="%.4f", width="small", disabled=True),
                                     "cv_pct": st.column_config.NumberColumn("CV %", format="%.3f%%", width="small", disabled=True),
                                     "n_points": st.column_config.NumberColumn("n", format="%d", width="small", disabled=True),
                                 },

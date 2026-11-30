@@ -33,7 +33,8 @@ TEA_HEADERS = [
 IQC_LOTS_HEADERS = [
     "id", "instrument_name", "test_code", "test_full_name", "unit",
     "level_no", "level_name", "lot_no", "start_date", "cutoff_date",
-    "lot_status", "mean_val", "sd_val", "cv_pct", "n_points", "notes", "updated_at"
+    "lot_status", "mean_val", "sd_val", "cv_pct", "n_points", "notes", "updated_at",
+    "sd_segments"
 ]
 CV_SUMMARY_HEADERS = [
     "id", "quarter_period", "instrument_name", "test_code", "unit",
@@ -46,6 +47,7 @@ SIGMA_SUMMARY_HEADERS = [
     "level_no", "level_name", "tea_source", "tea_pct", "bias_pct", "cv_pct",
     "sigma_val", "sigma_grade", "westgard_rules", "qc_freq_note", "updated_at"
 ]
+
 
 def normalize_test_info(test_code: str, test_full_name: str = "") -> Tuple[str, str]:
     """Unify GOT -> AST and GPT -> ALT across both new and existing records."""
@@ -157,6 +159,7 @@ def init_database():
     get_ws("iqc_cv_summary", CV_SUMMARY_HEADERS)
     get_ws("sigma_summary", SIGMA_SUMMARY_HEADERS)
     return True
+
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_all_batches() -> List[Dict[str, Any]]:
@@ -490,6 +493,7 @@ def delete_bias_summary_by_test(
                 _retry_gspread(ws.delete_rows, i + 1)
     clear_db_cache()
 
+
 # ==============================================================================
 # TEA STANDARDS STORAGE (tea_standards)
 # ==============================================================================
@@ -692,6 +696,7 @@ def update_tea_standards_bulk(df_edited: pd.DataFrame):
     _retry_gspread(ws.append_rows, new_rows)
     clear_db_cache()
 
+
 def delete_tea_standard(record_id: int):
     ws = get_ws("tea_standards", TEA_HEADERS)
     all_vals = _retry_gspread(ws.get_all_values)
@@ -703,11 +708,15 @@ def delete_tea_standard(record_id: int):
                 break
     clear_db_cache()
 
+
 # ==============================================================================
 # IQC LOTS & CUMULATIVE CV SUMMARY STORAGE (iqc_lots, iqc_cv_summary)
 # ==============================================================================
 def _ensure_ws_headers(ws, expected_headers: List[str]) -> List[List[Any]]:
-    """Đảm bảo dòng 1 của Sheet luôn là expected_headers; tự động chèn lại nếu bị mất header."""
+    """Đảm bảo dòng 1 của Sheet luôn là expected_headers; tự động mở rộng cột và cập nhật nếu cần."""
+    if ws.col_count < len(expected_headers):
+        _retry_gspread(ws.resize, rows=max(ws.row_count, 1000), cols=max(len(expected_headers), 20))
+
     all_vals = _retry_gspread(ws.get_all_values)
     if not all_vals:
         _retry_gspread(ws.append_row, list(expected_headers))
@@ -718,19 +727,18 @@ def _ensure_ws_headers(ws, expected_headers: List[str]) -> List[List[Any]]:
         _retry_gspread(ws.delete_rows, 1)
         return _ensure_ws_headers(ws, expected_headers)
 
-    # Nếu dòng 1 là dữ liệu (cột đầu tiên không phải 'id') do mất dòng tiêu đề trước đó
     if first_row[0].lower() != "id":
         _retry_gspread(ws.insert_row, list(expected_headers), 1)
         all_vals.insert(0, list(expected_headers))
         return all_vals
 
-    # Nếu dòng 1 là tiêu đề cũ nhưng khác số cột hiện tại
     if first_row != expected_headers:
         _retry_gspread(ws.insert_row, list(expected_headers), 1)
         _retry_gspread(ws.delete_rows, 2)
         all_vals[0] = list(expected_headers)
 
     return all_vals
+
 
 @st.cache_data(ttl=300, show_spinner=False)
 def get_all_iqc_lots() -> pd.DataFrame:
@@ -756,10 +764,12 @@ def get_all_iqc_lots() -> pd.DataFrame:
 
     df["id"] = df["id"].fillna(0).astype(int)
     df["level_no"] = df["level_no"].fillna(1).astype(int)
+    df["sd_segments"] = df["sd_segments"].fillna("").astype(str)
     return df[IQC_LOTS_HEADERS].sort_values(
         by=["instrument_name", "test_code", "level_no", "id"],
         ascending=[True, True, True, False],
     ).reset_index(drop=True)
+
 
 def save_iqc_lot(
     instrument_name: str,
@@ -777,6 +787,7 @@ def save_iqc_lot(
     cv_pct: float,
     n_points: Optional[int],
     notes: str = "",
+    sd_segments: str = "",
 ):
     ws = get_ws("iqc_lots", IQC_LOTS_HEADERS)
     all_vals = _ensure_ws_headers(ws, IQC_LOTS_HEADERS)
@@ -835,10 +846,12 @@ def save_iqc_lot(
         n_cell,
         str(notes).strip(),
         now_str,
+        str(sd_segments or "").strip(),
     ]
     _ensure_ws_capacity(ws, len(existing) + 10)
     _retry_gspread(ws.append_row, new_row)
     clear_db_cache()
+
 
 def delete_iqc_lot(record_id: int):
     ws = get_ws("iqc_lots", IQC_LOTS_HEADERS)
@@ -984,6 +997,7 @@ def delete_cv_summary_by_test(
             if match_test and match_inst and match_q:
                 _retry_gspread(ws.delete_rows, i + 1)
     clear_db_cache()
+
 
 # ==============================================================================
 # SIGMA & WESTGARD SUMMARY STORAGE (sigma_summary)
