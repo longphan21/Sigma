@@ -1,6 +1,7 @@
 import io
+import os
 import re
-from datetime import datetime
+from datetime import datetime, date
 from typing import List, Dict, Any, Tuple
 import pandas as pd
 import streamlit as st
@@ -16,6 +17,7 @@ from ui_theme import (
     render_step_lock_header,
 )
 from database import (
+    get_all_batches,
     get_all_results_joined,
     get_all_bias_summaries,
     get_all_tea_standards,
@@ -25,6 +27,17 @@ from database import (
     save_sigma_summary_records,
     delete_sigma_summary_by_test,
     parse_ym_tuple,
+)
+from word_exporter import (
+    SPECIALTY_OPTIONS,
+    find_default_template_path,
+    infer_specialty_group,
+    default_qc_level_labels,
+    parse_qc_level_labels_str,
+    round_sigma_int,
+    build_word_filename,
+    generate_westgard_word_bytes,
+    generate_batch_word_zip,
 )
 
 QUARTER_OPTIONS: List[Tuple[int, str, int]] = [
@@ -365,6 +378,296 @@ def _render_sigma_quarter_summary_table(
         st.rerun()
 
 
+def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, default_year: int):
+    """
+    Tab 3: Xuất biểu mẫu Word XN.QL.BM.035.04 tách riêng theo từng (Nhóm XN × Thiết bị).
+    """
+    if df_saved.empty:
+        with st.container(border=True):
+            st.markdown("#### :material/description: Chưa có dữ liệu Sigma để xuất Word")
+            st.write("Vui lòng tính và lưu kết quả ở **Tab 1. Sigma & Westgard Calculator** trước.")
+        return
+
+    # 1. Xây dựng tra cứu chương trình EQA (Sinh hóa / Miễn dịch / HbA1c...)
+    eqa_program_lookup: Dict[Tuple[str, str], str] = {}
+    eqa_inst_program_lookup: Dict[str, str] = {}
+    if not df_eqa.empty and "program_name" in df_eqa.columns:
+        for _, r in df_eqa[["instrument_name", "test_code", "program_name", "program_code"]].drop_duplicates().iterrows():
+            i_k = str(r.get("instrument_name", "") or "").strip().lower()
+            t_k = str(r.get("test_code", "") or "").strip().upper()
+            p_txt = f"{r.get('program_name', '')} {r.get('program_code', '')}".strip()
+            if i_k and t_k and p_txt:
+                eqa_program_lookup[(i_k, t_k)] = p_txt
+            if i_k and p_txt and i_k not in eqa_inst_program_lookup:
+                eqa_inst_program_lookup[i_k] = p_txt
+
+    batches = get_all_batches()
+    for b in batches:
+        i_k = str(b.get("instrument_name", "") or "").strip().lower()
+        p_txt = f"{b.get('program_name', '')} {b.get('program_code', '')}".strip()
+        if i_k and p_txt and i_k not in eqa_inst_program_lookup:
+            eqa_inst_program_lookup[i_k] = p_txt
+
+    # ==========================================================================
+    # STEP 1: CHỌN KỲ QUÝ, THÔNG TIN BIỂU MẪU ISO & FILE MẪU TRẮNG
+    # ==========================================================================
+    with st.container(border=True):
+        st.markdown("#### :material/tune: 1. Cấu hình biểu mẫu Word (XN.QL.BM.035.04)")
+
+        saved_quarters = sorted(
+            [str(q).strip() for q in df_saved["quarter_period"].dropna().unique().tolist() if str(q).strip()],
+            reverse=True,
+        )
+        c1, c2, c3, c4, c5 = st.columns([1.0, 0.8, 1.1, 1.2, 1.1], vertical_alignment="bottom")
+        sel_q_word = c1.selectbox(
+            "Kỳ đánh giá (Quarter)",
+            options=saved_quarters,
+            key="word_exp_quarter_sel",
+        )
+        issue_no_in = c2.text_input(
+            "Lần ban hành",
+            value="05",
+            key="word_exp_issue_no",
+        )
+        effective_date_in = c3.text_input(
+            "Ngày hiệu lực",
+            value="08/10/2026",
+            key="word_exp_eff_date",
+        )
+        use_sign_date = c4.selectbox(
+            "Ngày ký cuối trang",
+            options=["Để trống (……)", "Điền ngày cụ thể"],
+            key="word_exp_sign_mode",
+        )
+        picked_doc_date = c5.date_input(
+            "Ngày trên tên file / ký",
+            value=date.today(),
+            format="DD/MM/YYYY",
+            key="word_exp_doc_date",
+        )
+
+        opt_c1, opt_c2 = st.columns([1.6, 3.4], vertical_alignment="center")
+        cap_sigma_6 = opt_c1.checkbox(
+            "Giới hạn Sigma Score tối đa 6 (như biểu mẫu khoa)",
+            value=True,
+            key="word_exp_cap6",
+        )
+
+        default_tpl_path = find_default_template_path()
+        uploaded_tpl = opt_c2.file_uploader(
+            "File mẫu Word trắng (tùy chọn upload đè nếu muốn đổi biểu mẫu)",
+            type=["docx"],
+            key="word_exp_tpl_uploader",
+        )
+
+        template_source = None
+        if uploaded_tpl is not None:
+            template_source = uploaded_tpl.getvalue()
+            tpl_status_html = f'<span class="status-badge badge-pass">✓ Đang dùng file upload: {uploaded_tpl.name}</span>'
+        elif default_tpl_path is not None:
+            template_source = default_tpl_path
+            tpl_status_html = f'<span class="status-badge badge-pass">✓ Đã nạp mẫu mặc định: {os.path.basename(default_tpl_path)}</span>'
+        else:
+            tpl_status_html = '<span class="status-badge badge-fail">✕ Chưa tìm thấy templates/XN.QL.BM.035.04_blank.docx — vui lòng chép file vào thư mục templates/ hoặc upload ở trên</span>'
+
+        render_html(f"""
+        <div class="history-meta-bar" style="margin-top:6px;">
+            <span>📄 <b>Trạng thái file mẫu:</b> {tpl_status_html}</span>
+            <span>📏 <b>Quy tắc xuất:</b> Sigma làm tròn số nguyên • <code>&lt; 5σ</code> áp dụng Westgard cổ điển (<code>1₃ₛ/2₂ₛ/R₄ₛ/4₁ₛ/10ₓ</code>)</span>
+        </div>
+        """)
+
+    # ==========================================================================
+    # STEP 2: XEM TRƯỚC & TINH CHỈNH PHÂN NHÓM (MIỄN DỊCH / SINH HÓA) & MỨC QC
+    # ==========================================================================
+    df_q_word = df_saved[
+        df_saved["quarter_period"].astype(str).str.strip().str.lower() == sel_q_word.lower()
+    ].copy()
+
+    if df_q_word.empty:
+        render_html(f'<div class="search-result-pill">Không có dữ liệu Sigma cho kỳ <b>{sel_q_word}</b>.</div>')
+        return
+
+    meta_rows = []
+    for (inst_raw, test_code), grp in df_q_word.groupby(["instrument_name", "test_code"], sort=True):
+        grp_s = grp.sort_values(by="level_no", ascending=True)
+        lv_nos = grp_s["level_no"].fillna(1).astype(int).tolist()
+        def_spec = infer_specialty_group(
+            instrument_name=str(inst_raw),
+            test_code=str(test_code),
+            eqa_program_lookup=eqa_program_lookup,
+            eqa_inst_program_lookup=eqa_inst_program_lookup,
+        )
+        def_lv_labels = default_qc_level_labels(str(inst_raw), lv_nos)
+        sigma_preview = " / ".join(
+            [str(round_sigma_int(v, cap_at_6=cap_sigma_6)) for v in grp_s["sigma_val"].tolist()]
+        )
+        meta_rows.append({
+            "include": True,
+            "specialty": def_spec,
+            "instrument_raw": str(inst_raw),
+            "instrument_display": str(inst_raw),
+            "test_code": str(test_code),
+            "qc_levels": ", ".join(def_lv_labels),
+            "sigma_preview": sigma_preview,
+            "n_levels": len(lv_nos),
+        })
+
+    df_meta_in = pd.DataFrame(meta_rows)
+
+    with st.container(border=True):
+        st.markdown(f"#### :material/checklist: 2. Phân nhóm Miễn dịch / Sinh hóa & Mức QC xuất Word ({sel_q_word})")
+        render_html("""
+        <div style="font-size:0.78rem; color:#334E68; margin-bottom:6px;">
+            Hệ thống tự phân nhóm theo dữ liệu EQA &amp; tên máy, đồng thời gợi ý mức QC (ví dụ <b>Alinity i → 2, 3</b>; <b>Cobas → 1, 2</b>). Bạn có thể sửa trực tiếp cột <b>Nhóm XN</b>, <b>Tên thiết bị in</b> hoặc <b>Mức QC xuất Word</b> trước khi bấm xuất.
+        </div>
+        """)
+
+        edited_meta = st.data_editor(
+            df_meta_in,
+            column_config={
+                "include": st.column_config.CheckboxColumn("☑️ Xuất", width="small"),
+                "specialty": st.column_config.SelectboxColumn("Nhóm XN", options=SPECIALTY_OPTIONS, width="small"),
+                "instrument_raw": st.column_config.TextColumn("Thiết bị (DB)", width="medium", disabled=True),
+                "instrument_display": st.column_config.TextColumn("Tên thiết bị in trên Word", width="medium"),
+                "test_code": st.column_config.TextColumn("Tên xét nghiệm", width="small", disabled=True),
+                "qc_levels": st.column_config.TextColumn("Mức QC xuất Word", width="small"),
+                "sigma_preview": st.column_config.TextColumn("Sigma (làm tròn)", width="small", disabled=True),
+                "n_levels": st.column_config.NumberColumn("Số mức", format="%d", width="small", disabled=True),
+            },
+            use_container_width=True,
+            hide_index=True,
+            key=f"word_exp_meta_editor_{sel_q_word}_{int(cap_sigma_6)}",
+        )
+
+    # ==========================================================================
+    # STEP 3: TÁCH FILE THEO TỪNG CẶP (NHÓM XN × THIẾT BỊ) & TẢI VỀ
+    # ==========================================================================
+    selected_meta = edited_meta[edited_meta["include"] == True].copy()
+
+    with st.container(border=True):
+        st.markdown("#### :material/download: 3. Tải file Word tách riêng theo từng Nhóm XN & Thiết bị")
+
+        if template_source is None:
+            st.warning("Chưa có file mẫu Word trắng. Hãy chép file blank vào `templates/XN.QL.BM.035.04_blank.docx` hoặc upload ở Bước 1.")
+            return
+
+        if selected_meta.empty:
+            render_html('<div class="search-result-pill">Chưa chọn xét nghiệm nào để xuất Word.</div>')
+            return
+
+        sign_date_for_footer = picked_doc_date if use_sign_date == "Điền ngày cụ thể" else None
+
+        # Gom nhóm theo cặp (specialty, instrument_display)
+        groups_payload: List[Dict[str, Any]] = []
+        for (spec_name, inst_disp), m_grp in selected_meta.groupby(["specialty", "instrument_display"], sort=True):
+            inst_disp_clean = str(inst_disp or "").strip()
+            # Lọc đúng các dòng trong df_q_word thuộc các cặp (instrument_raw, test_code) trong nhóm này
+            valid_pairs = set(
+                zip(
+                    m_grp["instrument_raw"].astype(str).tolist(),
+                    m_grp["test_code"].astype(str).tolist(),
+                )
+            )
+            sub_rows_mask = [
+                (str(r["instrument_name"]), str(r["test_code"])) in valid_pairs
+                for _, r in df_q_word.iterrows()
+            ]
+            df_sub = df_q_word[sub_rows_mask].copy()
+
+            qc_level_map: Dict[str, List[str]] = {}
+            for _, mr in m_grp.iterrows():
+                t_u = str(mr["test_code"]).strip().upper()
+                sub_t = df_sub[df_sub["test_code"].astype(str).str.upper() == t_u].sort_values(by="level_no")
+                fb_nos = sub_t["level_no"].fillna(1).astype(int).tolist()
+                qc_level_map[t_u] = parse_qc_level_labels_str(
+                    mr.get("qc_levels", ""),
+                    expected_count=len(fb_nos),
+                    fallback_nos=fb_nos,
+                )
+
+            groups_payload.append({
+                "specialty": str(spec_name),
+                "instrument_display": inst_disp_clean,
+                "df": df_sub,
+                "qc_level_map": qc_level_map,
+                "n_tests": int(df_sub["test_code"].nunique()),
+            })
+
+        # Nút tải tất cả thành 1 file ZIP (khi có >= 1 nhóm)
+        zip_bytes = generate_batch_word_zip(
+            groups_payload=groups_payload,
+            template_source=template_source,
+            issue_no=issue_no_in,
+            effective_date=effective_date_in,
+            sign_date=sign_date_for_footer,
+            quarter_period=sel_q_word,
+            cap_sigma_at_6=cap_sigma_6,
+        )
+        zip_fname = f"XN.QL.BM.035.04_Bang_Lua_Chon_Luat_Noi_Kiem_{sel_q_word.replace('/', '-')}_{picked_doc_date.strftime('%d.%m.%y')}.zip"
+
+        top_l, top_r = st.columns([2.6, 1.4], vertical_alignment="center")
+        with top_l:
+            render_html(f"""
+            <div class="history-meta-bar" style="margin-bottom:0;">
+                <span>📦 <b>Tổng số file Word sẽ tách:</b> <span class="lot-pill">{len(groups_payload)} file</span></span>
+                <span>🧪 <b>Tổng xét nghiệm:</b> <b>{len(selected_meta)}</b></span>
+            </div>
+            """)
+        with top_r:
+            st.download_button(
+                f":material/folder_zip: Tải tất cả ({len(groups_payload)} file .docx dạng .zip)",
+                data=zip_bytes,
+                file_name=zip_fname,
+                mime="application/zip",
+                type="primary",
+                use_container_width=True,
+                key=f"dl_word_zip_all_{sel_q_word}",
+            )
+
+        render_html('<div style="height:8px;"></div>')
+
+        # Danh sách nút tải lẻ từng file .docx (mỗi cặp Nhóm XN × Thiết bị 1 nút riêng)
+        for idx_g, grp_item in enumerate(groups_payload):
+            spec_lbl = grp_item["specialty"]
+            inst_lbl = grp_item["instrument_display"]
+            n_t = grp_item["n_tests"]
+            docx_fname = build_word_filename(
+                specialty=spec_lbl,
+                instrument_display=inst_lbl,
+                doc_date=picked_doc_date,
+                quarter_period=sel_q_word,
+            )
+            docx_bytes = generate_westgard_word_bytes(
+                df_group=grp_item["df"],
+                template_source=template_source,
+                instrument_display=inst_lbl,
+                qc_level_map=grp_item["qc_level_map"],
+                issue_no=issue_no_in,
+                effective_date=effective_date_in,
+                sign_date=sign_date_for_footer,
+                cap_sigma_at_6=cap_sigma_6,
+            )
+
+            row_l, row_r = st.columns([3.0, 1.2], vertical_alignment="center")
+            with row_l:
+                render_html(f"""
+                <div class="eval-result-box eval-result-pass" style="margin-top:0; margin-bottom:4px;">
+                    <span>📄 <b>[{spec_lbl}] {inst_lbl}</b> &nbsp;—&nbsp; <code>{docx_fname}</code></span>
+                    <span class="lot-pill">{n_t} xét nghiệm</span>
+                </div>
+                """)
+            with row_r:
+                st.download_button(
+                    ":material/description: Tải file Word",
+                    data=docx_bytes,
+                    file_name=docx_fname,
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    use_container_width=True,
+                    key=f"dl_word_single_{sel_q_word}_{idx_g}",
+                )
+
+
 def render_sigma_calculator_page():
     render_page_banner("Six Sigma & Westgard Rules Calculator")
 
@@ -388,9 +691,10 @@ def render_sigma_calculator_page():
     )
     years_in_db = sorted(list({yr for yr, _ in ym_parsed if yr > 2000} | {datetime.now().year, 2026}), reverse=True)
 
-    tab_calc, tab_saved = st.tabs([
+    tab_calc, tab_saved, tab_word = st.tabs([
         "🧮 1. Sigma & Westgard Calculator",
         "📋 2. Saved Quarterly Sigma Summary",
+        "📄 3. Export Word (XN.QL.BM.035.04)",
     ])
 
     with tab_calc:
@@ -758,8 +1062,8 @@ def render_sigma_calculator_page():
     # ==========================================================================
     # TAB 2: SAVED QUARTERLY SIGMA & WESTGARD SUMMARY (Q1, Q2, Q3, Q4)
     # ==========================================================================
+    df_saved = get_all_sigma_summaries()
     with tab_saved:
-        df_saved = get_all_sigma_summaries()
         with st.container(border=True):
             st.markdown("#### :material/table_chart: Quarterly Six Sigma & Westgard Summary")
 
@@ -895,3 +1199,9 @@ def render_sigma_calculator_page():
                         key_suffix=f"sig_all_q_{sel_view_year}",
                         selected_inst=sel_view_inst,
                     )
+
+    # ==========================================================================
+    # TAB 3: EXPORT WORD (BIỂU MẪU XN.QL.BM.035.04)
+    # ==========================================================================
+    with tab_word:
+        _render_word_export_tab(df_saved=df_saved, df_eqa=df_eqa, default_year=int(sel_year))
