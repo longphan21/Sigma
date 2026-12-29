@@ -2,7 +2,6 @@ import io
 import os
 import re
 import zipfile
-from copy import deepcopy
 from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -56,13 +55,219 @@ IMMUNO_ANALYTE_KEYWORDS = {
 }
 
 HEME_ANALYTE_KEYWORDS = {
-    "HB", "HGB", "RBC", "RBC-OPT", "RBC-IMP", "WBC", "WBC-OPT", "WBC-IMP",
-    "PLT", "PLT-OPT", "PLT-IMP", "HCT", "MCV", "MCH", "MCHC", "RDW", "MPV",
+    "HB", "HGB", "RBC", "RBC-OPT", "RBC-IMP", "RBC-O", "RBC-I",
+    "WBC", "WBC-OPT", "WBC-IMP", "WBC-O", "WBC-I",
+    "PLT", "PLT-OPT", "PLT-IMP", "PLT-O", "PLT-I", "PLT-F",
+    "HCT", "MCV", "MCH", "MCHC", "RDW", "RDW-CV", "RDW-SD", "MPV",
 }
 
 COAG_ANALYTE_KEYWORDS = {
     "PT", "INR", "APTT", "FIB", "FIBRINOGEN", "TT", "D-DIMER",
 }
+
+# Bảng ánh xạ từ mã viết tắt / ký hiệu ngoại kiểm (VEQAS) sang tên thông dụng in trên biểu mẫu Word
+COMMON_ANALYTE_DISPLAY_NAMES: Dict[str, str] = {
+    # Huyết học
+    "HB": "Hemoglobin",
+    "HGB": "Hemoglobin",
+    "HB-OPT": "Hemoglobin",
+    "RBC": "RBC",
+    "RBC-OPT": "RBC",
+    "RBC-IMP": "RBC",
+    "RBC-O": "RBC",
+    "RBC-I": "RBC",
+    "WBC": "WBC",
+    "WBC-OPT": "WBC",
+    "WBC-IMP": "WBC",
+    "WBC-O": "WBC",
+    "WBC-I": "WBC",
+    "PLT": "PLT",
+    "PLT-OPT": "PLT",
+    "PLT-IMP": "PLT",
+    "PLT-O": "PLT",
+    "PLT-I": "PLT",
+    "PLT-F": "PLT",
+    "HCT": "HCT",
+    "MCV": "MCV",
+    "MCH": "MCH",
+    "MCHC": "MCHC",
+    "RDW": "RDW",
+    "RDW-CV": "RDW-CV",
+    "RDW-SD": "RDW-SD",
+    "MPV": "MPV",
+    # Sinh hóa
+    "PROT": "Protein",
+    "PRO": "Protein",
+    "TP": "Protein",
+    "TPROT": "Protein",
+    "TP2": "Protein",
+    "ALB": "Albumin",
+    "ALBU": "Albumin",
+    "GLU": "Glucose",
+    "GLUC": "Glucose",
+    "GLUC3": "Glucose",
+    "URE": "Urea",
+    "UREA": "Urea",
+    "UREL": "Urea",
+    "BUN": "BUN",
+    "CRE": "Creatinine",
+    "CREA": "Creatinine",
+    "CREAT": "Creatinine",
+    "CREJ2": "Creatinine",
+    "CREP2": "Creatinine",
+    "UA": "Acid Uric",
+    "URIC": "Acid Uric",
+    "UA2": "Acid Uric",
+    "CHOL": "Cholesterol",
+    "CHOL2": "Cholesterol",
+    "TC": "Cholesterol",
+    "TCHO": "Cholesterol",
+    "TRIG": "Triglyceride",
+    "TRIGL": "Triglyceride",
+    "TG": "Triglyceride",
+    "HDL": "HDL-C",
+    "HDL-C": "HDL-C",
+    "HDLC": "HDL-C",
+    "HDLC4": "HDL-C",
+    "LDL": "LDL-C",
+    "LDL-C": "LDL-C",
+    "LDLC": "LDL-C",
+    "LDLC3": "LDL-C",
+    "TBIL": "Bilirubin TP",
+    "BIL-T": "Bilirubin TP",
+    "BILT": "Bilirubin TP",
+    "BILT3": "Bilirubin TP",
+    "DBIL": "Bilirubin TT",
+    "BIL-D": "Bilirubin TT",
+    "BILD": "Bilirubin TT",
+    "BILD2": "Bilirubin TT",
+    "ALT": "ALT",
+    "GPT": "ALT",
+    "ALAT": "ALT",
+    "AST": "AST",
+    "GOT": "AST",
+    "ASAT": "AST",
+    "GGT": "GGT",
+    "GGT-2": "GGT",
+    "ALP": "ALP",
+    "ALKP": "ALP",
+    "AMY": "Amylase",
+    "AMYL": "Amylase",
+    "AMYL2": "Amylase",
+    "LIP": "Lipase",
+    "LIPA": "Lipase",
+    "LDH": "LDH",
+    "LDHI2": "LDH",
+    "CK": "CK",
+    "CPK": "CK",
+    "CK-MB": "CK-MB",
+    "CKMB": "CK-MB",
+    "CA": "Calcium",
+    "CALC": "Calcium",
+    "CA2": "Calcium",
+    "MG": "Magnesium",
+    "MAG": "Magnesium",
+    "MG2": "Magnesium",
+    "PHOS": "Phosphorus",
+    "PHOS2": "Phosphorus",
+    "IP": "Phosphorus",
+    "FE": "Iron",
+    "IRON": "Iron",
+    "IRON2": "Iron",
+    "NA": "Sodium",
+    "K": "Potassium",
+    "CL": "Chloride",
+    "CRP": "CRP",
+    "CRPLX": "CRP",
+    "HS-CRP": "hs-CRP",
+    "RF": "RF",
+    "RF-II": "RF",
+    "ASO": "ASO",
+    "ASLO": "ASO",
+    "HBA1C": "HbA1c",
+    "A1C": "HbA1c",
+    # Miễn dịch
+    "TSH": "TSH",
+    "FT3": "FT3",
+    "FT4": "FT4",
+    "T3": "T3",
+    "T4": "T4",
+    "AFP": "AFP",
+    "CEA": "CEA",
+    "CA125": "CA 125",
+    "CA 125": "CA 125",
+    "CA15-3": "CA 15-3",
+    "CA 15-3": "CA 15-3",
+    "CA19-9": "CA 19-9",
+    "CA 19-9": "CA 19-9",
+    "CA72-4": "CA 72-4",
+    "CA 72-4": "CA 72-4",
+    "PSA": "PSA",
+    "TPSA": "Total PSA",
+    "FPSA": "Free PSA",
+    "FER": "Ferritin",
+    "FERR": "Ferritin",
+    "FERRITIN": "Ferritin",
+    "BHCG": "β-hCG",
+    "B-HCG": "β-hCG",
+    "HCG": "β-hCG",
+    "PCT": "Procalcitonin",
+    "PROCALCITONIN": "Procalcitonin",
+    "TNI": "Troponin I",
+    "HS-TNI": "hs-Troponin I",
+    "TNT": "Troponin T",
+    "HS-TNT": "hs-Troponin T",
+    "INS": "Insulin",
+    "INSULIN": "Insulin",
+    "CORT": "Cortisol",
+    "CORTISOL": "Cortisol",
+    "PRL": "Prolactin",
+    "PROLACTIN": "Prolactin",
+    "E2": "Estradiol",
+    "PROG": "Progesterone",
+    "TESTO": "Testosterone",
+    "VIT D": "Vitamin D",
+    "VITD": "Vitamin D",
+    "25-OH VIT D": "Vitamin D",
+    "VIT B12": "Vitamin B12",
+    "VITB12": "Vitamin B12",
+    "B12": "Vitamin B12",
+    "FOL": "Folate",
+    "FOLATE": "Folate",
+    # Đông máu
+    "PT": "PT",
+    "INR": "INR",
+    "APTT": "APTT",
+    "FIB": "Fibrinogen",
+    "FIBRINOGEN": "Fibrinogen",
+    "D-DIMER": "D-Dimer",
+    "DDIMER": "D-Dimer",
+}
+
+
+def format_common_analyte_name(test_code: str, test_full_name: str = "") -> str:
+    """
+    Chuyển mã viết tắt / ký hiệu ngoại kiểm (VD: RBC-Opt, PLT-Opt, Hb, PROT, GLU...)
+    thành tên xét nghiệm thông dụng để in lên biểu mẫu Word.
+    """
+    raw_code = str(test_code or "").strip()
+    if not raw_code:
+        return str(test_full_name or "").strip()
+
+    code_upper = raw_code.upper()
+    if code_upper in COMMON_ANALYTE_DISPLAY_NAMES:
+        return COMMON_ANALYTE_DISPLAY_NAMES[code_upper]
+
+    # Loại bỏ hậu tố phương pháp thường gặp trong file ngoại kiểm (-Opt, -Imp, -O, -I, -F)
+    stripped = re.sub(r"[-_\s]+(OPT|IMP|OPTICAL|IMPEDANCE)$", "", raw_code, flags=re.IGNORECASE).strip()
+    if stripped.upper() in COMMON_ANALYTE_DISPLAY_NAMES:
+        return COMMON_ANALYTE_DISPLAY_NAMES[stripped.upper()]
+
+    # Nếu hậu tố đã bị gỡ khác với chuỗi gốc (VD: XYZ-Opt -> XYZ), ưu tiên chuỗi sạch
+    if stripped and stripped.lower() != raw_code.lower():
+        return stripped
+
+    return raw_code
 
 
 def find_default_template_path() -> Optional[str]:
@@ -262,7 +467,6 @@ def _add_styled_run(
     run.font.size = Pt(font_size)
     run.bold = bold
     run.font.subscript = subscript
-    # Thiết lập rFonts đầy đủ để Word Windows / LibreOffice hiển thị đúng Times New Roman
     rPr = run._r.get_or_add_rPr()
     rFonts = rPr.find(qn("w:rFonts"))
     if rFonts is None:
@@ -368,7 +572,6 @@ def _update_footer_sign_date(doc: Document, sign_date: Optional[date] = None):
         return
     sig_tbl = doc.tables[1]
 
-    # Xóa các hàng rỗng thừa ở cuối bảng chữ ký để không sinh thêm trang trắng
     for r_idx in range(len(sig_tbl.rows) - 1, 0, -1):
         row = sig_tbl.rows[r_idx]
         if not any(c.text.strip() for c in row.cells):
@@ -383,7 +586,6 @@ def _update_footer_sign_date(doc: Document, sign_date: Optional[date] = None):
             for p in cell.paragraphs:
                 if "Cà Mau" in p.text and "ngày" in p.text:
                     if p.runs:
-                        # Giữ tab đầu dòng nếu có
                         leading_tabs = ""
                         m_tab = re.match(r"^(\s+)", p.text)
                         if m_tab:
@@ -399,7 +601,6 @@ def _remove_trailing_blank_paragraphs(doc: Document):
     """Loại bỏ các đoạn rỗng thừa sau bảng chữ ký để tránh sinh trang trắng cuối tài liệu."""
     body = doc.element.body
     children = list(body)
-    # Đi ngược từ trước <w:sectPr>
     for el in reversed(children):
         tag = el.tag.split("}")[-1]
         if tag == "sectPr":
@@ -442,6 +643,7 @@ def generate_westgard_word_bytes(
     template_source: Union[str, bytes, io.BytesIO],
     instrument_display: str = "",
     qc_level_map: Optional[Dict[str, List[str]]] = None,
+    analyte_name_map: Optional[Dict[str, str]] = None,
     issue_no: str = "",
     effective_date: str = "",
     sign_date: Optional[date] = None,
@@ -450,6 +652,7 @@ def generate_westgard_word_bytes(
     """
     Xuất 1 file Word (.docx) hoàn chỉnh từ file mẫu trắng cho 1 nhóm (Nhóm XN × Thiết bị).
     - Tự động thêm dòng theo từng xét nghiệm và các mức QC của xét nghiệm đó.
+    - Hiển thị tên xét nghiệm thông dụng (RBC-Opt -> RBC, Hb -> Hemoglobin, PROT -> Protein...).
     - Gộp ô dọc (STT, Tên thiết bị, Tên xét nghiệm, Luật áp dụng, Nguồn TEa).
     - Sigma làm tròn nguyên; nếu Sigma < 5 -> áp dụng bộ quy tắc Westgard cổ điển và gộp 2 cột cuối.
     """
@@ -472,7 +675,6 @@ def generate_westgard_word_bytes(
     _set_row_tbl_header(header_row)
     _set_row_cant_split(header_row)
 
-    # Ghi nhận độ rộng chuẩn 12 cột từ dòng tiêu đề của file mẫu
     col_widths_dxa: List[int] = []
     for cell in header_row.cells:
         tcPr = cell._tc.find(qn("w:tcPr"))
@@ -480,7 +682,6 @@ def generate_westgard_word_bytes(
         w_val = int(tcW.get(qn("w:w"))) if (tcW is not None and tcW.get(qn("w:w"))) else 1100
         col_widths_dxa.append(w_val)
 
-    # Xóa các dòng trắng mẫu (từ dòng 1 trở đi) để tự thêm dòng sạch từ dữ liệu
     for r_idx in range(len(table.rows) - 1, 0, -1):
         table._tbl.remove(table.rows[r_idx]._tr)
 
@@ -493,7 +694,6 @@ def generate_westgard_word_bytes(
     df_work["level_no"] = pd.to_numeric(df_work["level_no"], errors="coerce").fillna(1).astype(int)
     df_work = df_work.sort_values(by=["test_code", "level_no"], ascending=[True, True]).reset_index(drop=True)
 
-    # Nhóm theo từng xét nghiệm (giữ thứ tự xuất hiện)
     grouped_analytes = list(df_work.groupby("test_code", sort=False))
 
     for stt, (test_code, grp) in enumerate(grouped_analytes, start=1):
@@ -501,10 +701,22 @@ def generate_westgard_word_bytes(
         n_lv = len(grp_sorted)
         inst_name_row = instrument_display.strip() or str(grp_sorted["instrument_name"].iloc[0]).strip()
         tea_source_str = str(grp_sorted["tea_source"].iloc[0] or "").strip()
+        full_name_db = (
+            str(grp_sorted["test_full_name"].iloc[0] or "").strip()
+            if "test_full_name" in grp_sorted.columns
+            else ""
+        )
+
+        # Lấy tên xét nghiệm thông dụng (ưu tiên tên người dùng đã chỉnh trong bảng preview)
+        code_upper = str(test_code).strip().upper()
+        if analyte_name_map and code_upper in analyte_name_map and str(analyte_name_map[code_upper]).strip():
+            display_test_name = str(analyte_name_map[code_upper]).strip()
+        else:
+            display_test_name = format_common_analyte_name(str(test_code), full_name_db)
 
         level_nos = grp_sorted["level_no"].tolist()
-        if qc_level_map and str(test_code).upper() in qc_level_map:
-            lv_labels = qc_level_map[str(test_code).upper()]
+        if qc_level_map and code_upper in qc_level_map:
+            lv_labels = qc_level_map[code_upper]
             if len(lv_labels) != n_lv:
                 lv_labels = default_qc_level_labels(inst_name_row, level_nos)
         else:
@@ -516,7 +728,6 @@ def generate_westgard_word_bytes(
         ]
         all_below_5 = all(s < 5 for s in sigma_ints)
 
-        # Tạo n_lv dòng mới cho xét nghiệm này
         created_rows = []
         for i in range(n_lv):
             new_row = table.add_row()
@@ -528,7 +739,6 @@ def generate_westgard_word_bytes(
                     _set_cell_borders(new_row.cells[ci])
             created_rows.append(new_row)
 
-        # Điền dữ liệu cho từng mức QC
         for i in range(n_lv):
             row_data = grp_sorted.iloc[i]
             w_row = created_rows[i]
@@ -545,17 +755,15 @@ def generate_westgard_word_bytes(
                     _write_plain_cell(w_row.cells[10], f"N = {n_qc_run}\nR = 1")
                     _write_westgard_high_sigma_cell(w_row.cells[11], sigma_ints[i], num_levels=n_lv)
                 else:
-                    # Mức này < 5 trong khi mức khác >= 5 -> gộp ngang cột 10 & 11 trên riêng dòng này
                     merged_rule_cell = w_row.cells[10].merge(w_row.cells[11])
                     _write_westgard_classic_cell(merged_rule_cell)
 
-        # Gộp ô dọc cho các cột chung của xét nghiệm (0: STT, 1: Thiết bị, 2: Tên XN, 4: Luật áp dụng, 6: Nguồn TEa)
         first_row = created_rows[0]
         last_row = created_rows[-1]
         merged_common_vals = {
             0: str(stt),
             1: inst_name_row,
-            2: str(test_code).strip(),
+            2: display_test_name,
             4: "Westgard\nSigma",
             6: tea_source_str,
         }
@@ -565,7 +773,6 @@ def generate_westgard_word_bytes(
                 target_cell = first_row.cells[col_idx].merge(last_row.cells[col_idx])
             _write_plain_cell(target_cell, text_val)
 
-        # Nếu tất cả các mức của xét nghiệm đều < 5 -> gộp ngang + dọc 2 cột cuối thành 1 ô Westgard cổ điển
         if all_below_5:
             classic_cell = first_row.cells[10].merge(last_row.cells[11])
             _write_westgard_classic_cell(classic_cell)
@@ -598,12 +805,14 @@ def generate_batch_word_zip(
             inst_display = grp["instrument_display"]
             df_sub = grp["df"]
             qc_level_map = grp.get("qc_level_map", {})
+            analyte_name_map = grp.get("analyte_name_map", {})
 
             docx_bytes = generate_westgard_word_bytes(
                 df_group=df_sub,
                 template_source=template_source,
                 instrument_display=inst_display,
                 qc_level_map=qc_level_map,
+                analyte_name_map=analyte_name_map,
                 issue_no=issue_no,
                 effective_date=effective_date,
                 sign_date=sign_date,
@@ -616,7 +825,6 @@ def generate_batch_word_zip(
                 doc_date=sign_date,
                 quarter_period=quarter_period,
             )
-            # Tránh trùng tên file trong zip
             if fname in used_names:
                 stem, ext = os.path.splitext(fname)
                 idx = 2

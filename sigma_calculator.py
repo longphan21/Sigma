@@ -31,6 +31,7 @@ from database import (
 from word_exporter import (
     SPECIALTY_OPTIONS,
     find_default_template_path,
+    format_common_analyte_name,
     infer_specialty_group,
     default_qc_level_labels,
     parse_qc_level_labels_str,
@@ -478,7 +479,7 @@ def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, defaul
         """)
 
     # ==========================================================================
-    # STEP 2: XEM TRƯỚC & TINH CHỈNH PHÂN NHÓM (MIỄN DỊCH / SINH HÓA) & MỨC QC
+    # STEP 2: XEM TRƯỚC & TINH CHỈNH PHÂN NHÓM, TÊN XN THÔNG DỤNG & MỨC QC
     # ==========================================================================
     df_q_word = df_saved[
         df_saved["quarter_period"].astype(str).str.strip().str.lower() == sel_q_word.lower()
@@ -492,6 +493,11 @@ def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, defaul
     for (inst_raw, test_code), grp in df_q_word.groupby(["instrument_name", "test_code"], sort=True):
         grp_s = grp.sort_values(by="level_no", ascending=True)
         lv_nos = grp_s["level_no"].fillna(1).astype(int).tolist()
+        full_name_db = (
+            str(grp_s["test_full_name"].iloc[0] or "").strip()
+            if "test_full_name" in grp_s.columns
+            else ""
+        )
         def_spec = infer_specialty_group(
             instrument_name=str(inst_raw),
             test_code=str(test_code),
@@ -499,6 +505,7 @@ def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, defaul
             eqa_inst_program_lookup=eqa_inst_program_lookup,
         )
         def_lv_labels = default_qc_level_labels(str(inst_raw), lv_nos)
+        def_test_display = format_common_analyte_name(str(test_code), full_name_db)
         sigma_preview = " / ".join(
             [str(round_sigma_int(v, cap_at_6=cap_sigma_6)) for v in grp_s["sigma_val"].tolist()]
         )
@@ -508,6 +515,7 @@ def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, defaul
             "instrument_raw": str(inst_raw),
             "instrument_display": str(inst_raw),
             "test_code": str(test_code),
+            "test_display": def_test_display,
             "qc_levels": ", ".join(def_lv_labels),
             "sigma_preview": sigma_preview,
             "n_levels": len(lv_nos),
@@ -516,10 +524,10 @@ def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, defaul
     df_meta_in = pd.DataFrame(meta_rows)
 
     with st.container(border=True):
-        st.markdown(f"#### :material/checklist: 2. Phân nhóm Miễn dịch / Sinh hóa & Mức QC xuất Word ({sel_q_word})")
+        st.markdown(f"#### :material/checklist: 2. Phân nhóm, Tên XN thông dụng & Mức QC xuất Word ({sel_q_word})")
         render_html("""
         <div style="font-size:0.78rem; color:#334E68; margin-bottom:6px;">
-            Hệ thống tự phân nhóm theo dữ liệu EQA &amp; tên máy, đồng thời gợi ý mức QC (ví dụ <b>Alinity i → 2, 3</b>; <b>Cobas → 1, 2</b>). Bạn có thể sửa trực tiếp cột <b>Nhóm XN</b>, <b>Tên thiết bị in</b> hoặc <b>Mức QC xuất Word</b> trước khi bấm xuất.
+            Hệ thống tự chuẩn hóa tên thông dụng (VD: <b>RBC-Opt → RBC</b>, <b>PLT-Opt → PLT</b>, <b>Hb → Hemoglobin</b>, <b>PROT → Protein</b>...) và gợi ý mức QC. Bạn có thể sửa trực tiếp các cột <b>Nhóm XN</b>, <b>Tên thiết bị in</b>, <b>Tên XN in trên Word</b> hoặc <b>Mức QC xuất Word</b> trước khi xuất.
         </div>
         """)
 
@@ -529,8 +537,9 @@ def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, defaul
                 "include": st.column_config.CheckboxColumn("☑️ Xuất", width="small"),
                 "specialty": st.column_config.SelectboxColumn("Nhóm XN", options=SPECIALTY_OPTIONS, width="small"),
                 "instrument_raw": st.column_config.TextColumn("Thiết bị (DB)", width="medium", disabled=True),
-                "instrument_display": st.column_config.TextColumn("Tên thiết bị in trên Word", width="medium"),
-                "test_code": st.column_config.TextColumn("Tên xét nghiệm", width="small", disabled=True),
+                "instrument_display": st.column_config.TextColumn("Tên thiết bị in", width="medium"),
+                "test_code": st.column_config.TextColumn("Mã XN (EQA)", width="small", disabled=True),
+                "test_display": st.column_config.TextColumn("Tên XN in trên Word", width="medium"),
                 "qc_levels": st.column_config.TextColumn("Mức QC xuất Word", width="small"),
                 "sigma_preview": st.column_config.TextColumn("Sigma (làm tròn)", width="small", disabled=True),
                 "n_levels": st.column_config.NumberColumn("Số mức", format="%d", width="small", disabled=True),
@@ -558,11 +567,9 @@ def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, defaul
 
         sign_date_for_footer = picked_doc_date if use_sign_date == "Điền ngày cụ thể" else None
 
-        # Gom nhóm theo cặp (specialty, instrument_display)
         groups_payload: List[Dict[str, Any]] = []
         for (spec_name, inst_disp), m_grp in selected_meta.groupby(["specialty", "instrument_display"], sort=True):
             inst_disp_clean = str(inst_disp or "").strip()
-            # Lọc đúng các dòng trong df_q_word thuộc các cặp (instrument_raw, test_code) trong nhóm này
             valid_pairs = set(
                 zip(
                     m_grp["instrument_raw"].astype(str).tolist(),
@@ -576,6 +583,7 @@ def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, defaul
             df_sub = df_q_word[sub_rows_mask].copy()
 
             qc_level_map: Dict[str, List[str]] = {}
+            analyte_name_map: Dict[str, str] = {}
             for _, mr in m_grp.iterrows():
                 t_u = str(mr["test_code"]).strip().upper()
                 sub_t = df_sub[df_sub["test_code"].astype(str).str.upper() == t_u].sort_values(by="level_no")
@@ -585,16 +593,19 @@ def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, defaul
                     expected_count=len(fb_nos),
                     fallback_nos=fb_nos,
                 )
+                disp_nm = str(mr.get("test_display", "") or "").strip()
+                if disp_nm:
+                    analyte_name_map[t_u] = disp_nm
 
             groups_payload.append({
                 "specialty": str(spec_name),
                 "instrument_display": inst_disp_clean,
                 "df": df_sub,
                 "qc_level_map": qc_level_map,
+                "analyte_name_map": analyte_name_map,
                 "n_tests": int(df_sub["test_code"].nunique()),
             })
 
-        # Nút tải tất cả thành 1 file ZIP (khi có >= 1 nhóm)
         zip_bytes = generate_batch_word_zip(
             groups_payload=groups_payload,
             template_source=template_source,
@@ -627,7 +638,6 @@ def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, defaul
 
         render_html('<div style="height:8px;"></div>')
 
-        # Danh sách nút tải lẻ từng file .docx (mỗi cặp Nhóm XN × Thiết bị 1 nút riêng)
         for idx_g, grp_item in enumerate(groups_payload):
             spec_lbl = grp_item["specialty"]
             inst_lbl = grp_item["instrument_display"]
@@ -643,6 +653,7 @@ def _render_word_export_tab(df_saved: pd.DataFrame, df_eqa: pd.DataFrame, defaul
                 template_source=template_source,
                 instrument_display=inst_lbl,
                 qc_level_map=grp_item["qc_level_map"],
+                analyte_name_map=grp_item["analyte_name_map"],
                 issue_no=issue_no_in,
                 effective_date=effective_date_in,
                 sign_date=sign_date_for_footer,
@@ -821,7 +832,6 @@ def render_sigma_calculator_page():
                 else (["Level 1 (LOW)", "Level 2 (MID)", "Level 3 (HIGH)"] if num_levels == 3 else ["Level 1"])
             )
 
-            # Tra cứu dữ liệu Bias đã lưu của Quý
             sub_bias = pd.DataFrame()
             if not df_bias_all.empty:
                 sub_bias = df_bias_all[
@@ -830,7 +840,6 @@ def render_sigma_calculator_page():
                     & (df_bias_all["quarter_period"].astype(str).str.strip().str.lower() == active_quarter_period.lower())
                 ]
 
-            # Tra cứu dữ liệu CV tích lũy đã lưu của Quý
             sub_cv = pd.DataFrame()
             if not df_cv_all.empty:
                 sub_cv = df_cv_all[
@@ -839,7 +848,6 @@ def render_sigma_calculator_page():
                     & (df_cv_all["quarter_period"].astype(str).str.strip().str.lower() == active_quarter_period.lower())
                 ]
 
-            # Tra cứu tất cả nguồn TEa của xét nghiệm này theo dòng máy đang chọn
             sub_tea = pd.DataFrame()
             if not df_tea_all.empty:
                 sub_tea = df_tea_all[
@@ -941,7 +949,6 @@ def render_sigma_calculator_page():
                 lv_no = idx + 1
                 lv_title = level_names[idx]
 
-                # Lấy đúng Bias% đã chọn của mức nồng độ này từ Tab 1
                 default_bias = 0.0
                 bias_months_info = "Chưa lưu ở Tab 1"
                 if not sub_bias.empty:
@@ -950,7 +957,6 @@ def render_sigma_calculator_page():
                         default_bias = float(m_b["chosen_bias_pct"].iloc[0] or 0.0)
                         bias_months_info = str(m_b["selected_batches"].iloc[0] or "-")
 
-                # Lấy đúng CV% tích lũy đã chọn của mức nồng độ này từ Tab 3
                 default_cv = 2.0
                 cv_lots_info = "Chưa lưu ở Tab 3"
                 if not sub_cv.empty:
@@ -1098,7 +1104,6 @@ def render_sigma_calculator_page():
                 if sel_view_inst != "All Instruments":
                     df_filtered_saved = df_filtered_saved[df_filtered_saved["instrument_name"] == sel_view_inst]
 
-                # Thống kê nhanh phân bố Sigma của các bản ghi đang lọc
                 total_lv_evals = len(df_filtered_saved)
                 cnt_6s = int((df_filtered_saved["sigma_val"] >= 6.0).sum())
                 cnt_5to6 = int(((df_filtered_saved["sigma_val"] >= 5.0) & (df_filtered_saved["sigma_val"] < 6.0)).sum())
